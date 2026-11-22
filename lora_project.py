@@ -62,11 +62,16 @@ def set_seed(seed: int) -> None:
 
 
 def get_device() -> torch.device:
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """NVIDIA GPU if present, else Apple-silicon GPU (MPS), else CPU."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
 
 def autocast(device: torch.device):
-    """bf16 autocast on GPUs that support it (L4, A100); fp32 otherwise."""
+    """bf16 autocast on NVIDIA GPUs that support it (L4, A100); fp32 otherwise (T4, Mac, CPU)."""
     if device.type == "cuda" and torch.cuda.is_bf16_supported():
         return torch.autocast("cuda", dtype=torch.bfloat16)
     return contextlib.nullcontext()
@@ -94,6 +99,25 @@ def pull_from_bucket(bucket_uri: Optional[str], local_dir: str, include_checkpoi
                   + res.stderr[-500:])
     except FileNotFoundError:
         print("warning: gsutil not found; outputs are NOT being copied from the bucket")
+
+
+def fetch_file_from_bucket(uri: str, local_path: str) -> bool:
+    """Copy one file from the bucket if it exists. Returns True if copied."""
+    try:
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        res = subprocess.run(["gsutil", "-q", "cp", uri, local_path], capture_output=True, text=True)
+        return res.returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def remove_from_bucket(uri: Optional[str]) -> None:
+    if not uri:
+        return
+    try:
+        subprocess.run(["gsutil", "-q", "rm", uri], capture_output=True, text=True)
+    except FileNotFoundError:
+        pass
 
 
 def sync_to_bucket(local_dir: str, bucket_uri: Optional[str]) -> None:
@@ -508,6 +532,9 @@ class RunConfig:
     split_dir: str = "outputs"
     bucket: Optional[str] = None      # e.g. "gs://my-team-lora"; None = no upload
     save_checkpoints: bool = True     # full fine-tuning checkpoints are ~0.8 GB each (bf16)
+    resume: bool = True               # continue an interrupted run from its last checkpoint step
+    overwrite: bool = False           # rerun a run that already finished
+    debug_subset: Optional[int] = None  # e.g. 512: tiny slices of the data for quick debugging
     fake_data: bool = False           # synthetic data for offline tests
     run_id: str = field(default="")
 
@@ -560,31 +587,71 @@ def load_checkpoint(cfg: RunConfig, path: str, device=None):
     return model.to(device), tok
 
 
+def _resume_path(run_dir: str) -> str:
+    return os.path.join(run_dir, "resume", "state.pt")
+
+
+def _trainable_state(model, cfg: RunConfig):
+    """Weights needed to resume: only A and B for LoRA, everything (fp32) for full fine-tuning."""
+    if cfg.method == "lora":
+        return lora_state_dict(model)
+    return {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+
+def save_resume_state(path, model, cfg, opt, sched, step, elapsed):
+    """Everything needed to continue exactly where we stopped. Written atomically (tmp file + rename)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    state = {"step": step, "elapsed": elapsed, "model": _trainable_state(model, cfg),
+             "opt": opt.state_dict(), "sched": sched.state_dict(),
+             "torch_rng": torch.get_rng_state(),
+             "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+    tmp = path + ".tmp"
+    torch.save(state, tmp)
+    os.replace(tmp, path)
+
+
 def train_run(cfg: RunConfig) -> str:
     """One fine-tuning run. Writes metrics.csv, config.json, summary.json and checkpoints.
 
+    Resumable: at every checkpoint step it also saves resume/state.pt (weights, optimizer,
+    scheduler, step) and copies the run to the bucket. If the machine is shut down (e.g. a Spot
+    VM), calling train_run again with the same config continues from the last saved step.
     Returns the run directory.
     """
     device = get_device()
     set_seed(cfg.seed)
     run_dir = os.path.join(cfg.out_root, cfg.run_id)
     ckpt_dir = os.path.join(run_dir, "checkpoints")
+    resume_file = _resume_path(run_dir)
+    run_bucket = cfg.bucket.rstrip("/") + "/" + cfg.run_id if cfg.bucket else None
+
+    # bring back an interrupted run from the bucket (metrics + resume state; not the checkpoints)
+    if cfg.resume and run_bucket:
+        pull_from_bucket(run_bucket, run_dir)
+        if not os.path.exists(resume_file):
+            fetch_file_from_bucket(run_bucket + "/resume/state.pt", resume_file)
+    if os.path.exists(os.path.join(run_dir, "summary.json")) and not cfg.overwrite:
+        print(f"[{cfg.run_id}] already finished (summary.json exists); set overwrite=True to redo it.")
+        return run_dir
     os.makedirs(ckpt_dir, exist_ok=True)
 
     model, tok = build_model_for_run(cfg, device)
     label_ids = label_token_ids(tok)
     batcher = SST2Batcher(tok, label_ids, cfg.max_len)
     data = load_sst2_splits(fake=cfg.fake_data, split_dir=cfg.split_dir)
-    train_rows, dev_rows = data["train"], data["dev"]
+    train_rows, dev_rows, test_rows = data["train"], data["dev"], data["test"]
     wiki_full = tokenize_text(tok, load_wikitext_text("test", fake=cfg.fake_data))
+    if cfg.debug_subset:   # quick debugging on a free GPU or a laptop: small slices of everything
+        n = cfg.debug_subset
+        train_rows, dev_rows, test_rows = train_rows[:n], dev_rows[:min(n, 200)], test_rows[:min(n, 200)]
+        wiki_full = wiki_full[:20_000]
     wiki_ids = wiki_full[:PPL_SUBSET_TOKENS]
-    test_rows = data["test"]
 
     trainable, total = count_params(model)
     with open(os.path.join(run_dir, "config.json"), "w") as f:
         json.dump({**asdict(cfg), "trainable_params": trainable, "total_params": total,
-                   "code_version": CODE_VERSION}, f, indent=2)
-    print(f"[{cfg.run_id}] trainable params: {trainable:,} of {total:,}")
+                   "code_version": CODE_VERSION, "device": str(device)}, f, indent=2)
+    print(f"[{cfg.run_id}] trainable params: {trainable:,} of {total:,} | device {device}")
 
     steps_per_epoch = len(train_rows) // cfg.batch_size
     total_steps = steps_per_epoch * cfg.epochs
@@ -601,10 +668,32 @@ def train_run(cfg: RunConfig) -> str:
         return max(0.0, (total_steps - step) / max(1, total_steps - cfg.warmup_steps))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-
     metrics_path = os.path.join(run_dir, "metrics.csv")
-    with open(metrics_path, "w", newline="") as f:
-        csv.writer(f).writerow(METRIC_COLUMNS)
+
+    # ---- resume or start fresh ------------------------------------------------
+    start_step, elapsed0 = 0, 0.0
+    if cfg.resume and os.path.exists(resume_file):
+        state = torch.load(resume_file, map_location="cpu", weights_only=False)
+        if cfg.method == "lora":
+            model.load_state_dict(state["model"], strict=False)
+        else:
+            model.load_state_dict(state["model"])
+        opt.load_state_dict(state["opt"])
+        sched.load_state_dict(state["sched"])
+        torch.set_rng_state(state["torch_rng"])
+        if state["cuda_rng"] is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(state["cuda_rng"])
+        start_step, elapsed0 = state["step"], state["elapsed"]
+        del state
+        # drop metric rows logged after the saved step (they will be logged again)
+        import pandas as pd
+        if os.path.exists(metrics_path):
+            m = pd.read_csv(metrics_path, keep_default_na=False)
+            m[m["step"].astype(int) <= start_step].to_csv(metrics_path, index=False)
+        print(f"[{cfg.run_id}] RESUMING from step {start_step} of {total_steps}")
+    else:
+        with open(metrics_path, "w", newline="") as f:
+            csv.writer(f).writerow(METRIC_COLUMNS)
 
     def fmt(x, spec):
         return "" if x is None else format(x, spec)
@@ -626,20 +715,26 @@ def train_run(cfg: RunConfig) -> str:
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
-    t0 = time.time()
+    t0 = time.time() - elapsed0     # wall time keeps counting across interruptions
 
-    # step 0 = the untouched model, so every curve starts at the base model
-    t_acc, p_full = full_eval()
-    log_row(0, None, sst2_accuracy(model, batcher, dev_rows, device=device),
-            perplexity(model, wiki_ids, device=device), "", t_acc, p_full)
+    if start_step == 0:
+        # step 0 = the untouched model, so every curve starts at the base model
+        t_acc, p_full = full_eval()
+        log_row(0, None, sst2_accuracy(model, batcher, dev_rows, device=device),
+                perplexity(model, wiki_ids, device=device), "", t_acc, p_full)
 
-    g = torch.Generator().manual_seed(cfg.seed)   # same seed -> same data order for every method
-    step, running, n_running = 0, 0.0, 0
+    # same seed -> same data order for every method; on resume, replay the order and skip ahead
+    g = torch.Generator().manual_seed(cfg.seed)
+    step, running, n_running = start_step, 0.0, 0
     model.train()
-    done = False
+    done = step >= total_steps
     for epoch in range(cfg.epochs):
+        if done:
+            break
         order = torch.randperm(len(train_rows), generator=g).tolist()
-        for i in range(steps_per_epoch):
+        if (epoch + 1) * steps_per_epoch <= step:
+            continue                                   # this epoch was finished before the interruption
+        for i in range(step - epoch * steps_per_epoch, steps_per_epoch):
             rows = [train_rows[j] for j in order[i * cfg.batch_size: (i + 1) * cfg.batch_size]]
             b = {k: v.to(device) for k, v in batcher.train_batch(rows).items()}
             with autocast(device):
@@ -670,17 +765,22 @@ def train_run(cfg: RunConfig) -> str:
                 running, n_running = 0.0, 0
                 model.train()
                 if is_ckpt:
+                    if cfg.resume and step < total_steps:
+                        save_resume_state(resume_file, model, cfg, opt, sched, step, time.time() - t0)
                     sync_to_bucket(run_dir, cfg.bucket)
             if step >= total_steps:
                 done = True
                 break
-        if done:
-            break
 
     summary = {"run_id": cfg.run_id, "steps": step, "wall_time_s": round(time.time() - t0, 1),
-               "peak_mem_gb": round(peak_memory_gb(), 2), "trainable_params": trainable}
+               "peak_mem_gb": round(peak_memory_gb(), 2), "trainable_params": trainable,
+               "resumed_from_step": start_step or None}
     with open(os.path.join(run_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
+    # the run is complete: the resume state (about 5 GB for full fine-tuning) is no longer needed
+    if os.path.exists(resume_file):
+        os.remove(resume_file)
+    remove_from_bucket((run_bucket + "/resume/state.pt") if run_bucket else None)
     sync_to_bucket(run_dir, cfg.bucket)
     print(f"[{cfg.run_id}] done: {summary}")
     return run_dir

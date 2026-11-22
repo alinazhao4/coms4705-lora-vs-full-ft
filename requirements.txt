@@ -1,0 +1,6 @@
+# PyTorch is preinstalled on Colab and on GCP Deep Learning VMs; install it yourself elsewhere
+transformers
+datasets
+scikit-learn
+pandas
+matplotlib
