@@ -197,9 +197,11 @@ In a notebook, set `DEBUG_SUBSET = 512` in notebook 2 instead.
    It saves the shared SST-2 dev split and `baselines.json` to the bucket.
 2. **The three 410M runs:** on a Spot VM with `train_cli.py` (Part F), or with notebook 2 in three
    sessions: `RUN = "full"`, `"lora8"`, `"lora64"`, all with `SEED = 1`.
+   **Agree who runs which `RUN`/`SEED` first:** each run writes only to its own folder in the bucket, so
+   different runs never interfere, but two sessions running the *same* run at once would.
    Every 200 steps each run logs dev accuracy, test accuracy and full WikiText-103 perplexity, saves a
    checkpoint, and copies everything to the bucket.
-3. **Notebook 3** once all three runs are done. It writes `results_table.csv`, a LaTeX table for the
+3. **Notebook 3** once all three runs are done (running it earlier is safe: it only uploads its own figures and tables). It writes `results_table.csv`, a LaTeX table for the
    milestone, `figures/training_curves.png`, `figures/learning_vs_forgetting.png` and the backup-rule decision.
 
 After the milestone, rerun notebook 2 with `SEED = 2` and `SEED = 3`; notebook 3 then reports means and

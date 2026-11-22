@@ -120,6 +120,31 @@ def remove_from_bucket(uri: Optional[str]) -> None:
         pass
 
 
+def push_outputs(out_dir: str, bucket_uri: Optional[str], rel_paths: List[str]) -> None:
+    """Upload ONLY the listed files/folders of out_dir to bucket_uri (same relative paths).
+
+    Never copies the whole outputs folder: that would also push this session's (possibly stale)
+    copies of other people's runs over newer versions in the bucket.
+    """
+    if not bucket_uri:
+        return
+    for rel in rel_paths:
+        src = os.path.join(out_dir, rel)
+        dest = bucket_uri.rstrip("/") + "/" + rel
+        if not os.path.exists(src):
+            print(f"note: {src} does not exist, not uploaded")
+            continue
+        cmd = (["gsutil", "-m", "-q", "rsync", "-r", src, dest] if os.path.isdir(src)
+               else ["gsutil", "-q", "cp", src, dest])
+        try:
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"WARNING: uploading {rel} to {dest} FAILED:\n" + res.stderr[-500:])
+        except FileNotFoundError:
+            print("warning: gsutil not found; outputs are NOT being copied to the bucket")
+            return
+
+
 def sync_to_bucket(local_dir: str, bucket_uri: Optional[str]) -> None:
     """Copy outputs to a Cloud Storage bucket (gs://...). No-op if bucket_uri is None."""
     if not bucket_uri:
@@ -403,7 +428,8 @@ def merge_lora(model: nn.Module) -> nn.Module:
         parent, child = _get_parent(model, n)
         lora = getattr(parent, child)
         lin = nn.Linear(lora.base.in_features, lora.base.out_features,
-                        bias=lora.base.bias is not None, device=lora.base.weight.device)
+                        bias=lora.base.bias is not None, device=lora.base.weight.device,
+                        dtype=lora.base.weight.dtype)
         with torch.no_grad():
             lin.weight.copy_(lora.merged_weight())
             if lora.base.bias is not None:
@@ -816,16 +842,21 @@ def check_lora_init_and_merge(model_name: str, r: int = 8, device=None) -> dict:
                          if n in frozen_before)
     b_moved = any(p.abs().sum().item() > 0 for n, p in model.named_parameters() if "lora_B" in n)
 
+    # Merge check in float64 on the CPU: in float32, rounding alone moves Pythia's logits by ~0.01
+    # (its activations are large), which would hide whether the merge itself is right.
     model.eval()
+    model = model.to("cpu", dtype=torch.float64)
+    xc = x.cpu()
     with torch.no_grad():
-        lora_logits = model(input_ids=x).logits.float()
+        lora_logits = model(input_ids=xc).logits
         merge_lora(model)
-        merge_diff = (model(input_ids=x).logits.float() - lora_logits).abs().max().item()
+        merge_diff = (model(input_ids=xc).logits - lora_logits).abs().max().item()
+    merge_rel = merge_diff / lora_logits.abs().max().item()
     res = {"trainable": trainable, "expected": expected, "init_max_logit_diff": init_diff,
            "frozen_params_changed": frozen_changed, "lora_B_moved": b_moved,
-           "merge_max_logit_diff": merge_diff}
+           "merge_max_logit_diff_fp64": merge_diff, "merge_relative_diff_fp64": merge_rel}
     res["pass"] = (trainable == expected and init_diff < 1e-4 and frozen_changed == 0
-                   and b_moved and merge_diff < 1e-3)
+                   and b_moved and merge_rel < 1e-8)
     return res
 
 
