@@ -171,10 +171,15 @@ can stop them at any moment. Our runs resume, so a stop costs at most about 200 
    python train_cli.py --run lora8 --seed 1 --bucket gs://coms4705-lora-vs-full-ft
    ```
    Detach with `Ctrl-b` then `d`; reattach later with `tmux attach -t run`.
-   For all three runs on one VM, one after another:
-   ```bash
-   for r in full lora8 lora64; do python train_cli.py --run $r --seed 1 --bucket gs://coms4705-lora-vs-full-ft; done
-   ```
+
+   **Two ways to split the three runs** (same total cost; never start the same run in two places at once):
+   * **In parallel (fastest; needs 3 GPUs):** each teammate runs ONE command on their own VM, with a
+     different `--run` (`full`, `lora8` or `lora64`), exactly as above.
+   * **In sequence on one VM (needs 1 GPU; about 3x the wall time):** one person runs all three:
+     ```bash
+     for r in full lora8 lora64; do python train_cli.py --run $r --seed 1 --bucket gs://coms4705-lora-vs-full-ft; done
+     ```
+     Rerunning the loop after an interruption skips finished runs and resumes the interrupted one.
 6. **If Google stops the VM,** start it again (**Start** in the console), SSH in, `cd coms4705-lora-vs-full-ft && git pull`, and
    rerun the same command (or the same loop): finished runs are skipped and the interrupted one resumes.
    If the zone has no capacity to restart, create a new Spot VM in another zone: the run resumes from the
@@ -237,6 +242,15 @@ We do not use `peft`.
 
 * **`git clone` fails with "Authentication failed" or "not found":** the token is missing, expired or not
   scoped to this repo (Part C), or `REPO_URL` has a typo. A private repo always looks "not found" without a token.
+* **`CANNOT WRITE TO gs://...` at setup, or an upload `FAILED` later:** do not close the runtime; outputs are
+  still in `lora_work/outputs` on it. Read the error: `403`/`AccessDenied` = grant your account Storage
+  Object Admin on the bucket; a sign-in error = run `from google.colab import auth; auth.authenticate_user()`;
+  `404` = typo in `BUCKET`. Then retry: `lp.push_outputs(OUT, OUT_BUCKET, [...the files...])` (notebooks 1, 3)
+  or `lp.sync_to_bucket(run_dir, cfg.bucket)` (notebook 2), and check with
+  `!gcloud storage ls -r gs://coms4705-lora-vs-full-ft/outputs`. Last resort before the runtime stops: zip
+  the outputs (`!cd /content/lora_work && zip -r outputs.zip outputs -x "*.pt"`) and download them, or copy
+  them to Google Drive, then upload to the bucket in the console.
+* **"nothing in gs://... yet":** normal on a first run; the folder appears once something is uploaded.
 * **"Label word ... is 2 tokens":** change `LABEL_WORDS` in `lora_project.py` (e.g. to ` good` / ` bad`)
   and say so in the write-up.
 * **Dataset not found:** the code tries `nyu-mll/glue` then `glue`, and `Salesforce/wikitext` then `wikitext`.
