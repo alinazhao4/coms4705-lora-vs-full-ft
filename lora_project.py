@@ -77,6 +77,13 @@ def autocast(device: torch.device):
     return contextlib.nullcontext()
 
 
+def precision_info(device: torch.device) -> dict:
+    """GPU name and the autocast dtype actually used, recorded in config.json for the report."""
+    bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    return {"gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else device.type,
+            "amp_dtype": "bf16 autocast" if bf16 else "fp32"}
+
+
 def peak_memory_gb() -> float:
     """Peak GPU memory allocated by PyTorch in this session (0 on CPU)."""
     if torch.cuda.is_available():
@@ -713,7 +720,7 @@ def train_run(cfg: RunConfig) -> str:
     trainable, total = count_params(model)
     with open(os.path.join(run_dir, "config.json"), "w") as f:
         json.dump({**asdict(cfg), "trainable_params": trainable, "total_params": total,
-                   "code_version": CODE_VERSION, "device": str(device)}, f, indent=2)
+                   "code_version": CODE_VERSION, "device": str(device), **precision_info(device)}, f, indent=2)
     print(f"[{cfg.run_id}] trainable params: {trainable:,} of {total:,} | device {device}")
 
     steps_per_epoch = len(train_rows) // cfg.batch_size
@@ -1082,52 +1089,64 @@ def plot_training_curves(df, path: str):
         p = r[r["ppl_subset"].notna()]
         axes[1].plot(p["step"], p["ppl_subset"], **kw)
     axes[0].set_xlabel("training step"); axes[0].set_ylabel("SST-2 dev accuracy (%)")
-    axes[1].set_xlabel("training step"); axes[1].set_ylabel("WikiText-103 perplexity (50k-token subset)")
+    axes[1].set_yscale("log")
+    axes[1].set_xlabel("training step"); axes[1].set_ylabel("WikiText-103 perplexity (log scale)")
     axes[0].legend(fontsize=8)
     fig.tight_layout(); fig.savefig(path, dpi=200); plt.close(fig)
 
 
 def plot_learning_vs_forgetting(df, path: str):
-    """Dev accuracy (x) against relative change in subset perplexity (y), one line per run."""
+    """Dev accuracy (x) against subset perplexity on a log scale (y), one line per run.
+    The dashed line is the base model's perplexity."""
     import matplotlib.pyplot as plt
     colors = _method_colors(df)
     fig, ax = plt.subplots(figsize=(5.5, 3.8))
+    base_vals = []
     for run_id, r in df[df["ppl_subset"].notna()].sort_values("step").groupby("run_id"):
-        base = r[r["step"] == 0]["ppl_subset"].iloc[0]
+        base_vals.append(r[r["step"] == 0]["ppl_subset"].iloc[0])
         label = r["label"].iloc[0]
-        ax.plot(r["dev_acc"], 100 * (r["ppl_subset"] - base) / base, color=colors[label],
+        ax.plot(r["dev_acc"], r["ppl_subset"], color=colors[label],
                 linestyle=_seed_style(run_id), marker="o", ms=3, label=f"{label} (seed {_seed_of(run_id)})")
+    if base_vals:
+        ax.axhline(float(np.mean(base_vals)), color="grey", lw=0.8, ls="--", label="base model")
+    ax.set_yscale("log")
     ax.set_xlabel("SST-2 dev accuracy (%)")
-    ax.set_ylabel("Perplexity change vs. base (%)")
-    ax.axhline(0, color="grey", lw=0.8)
+    ax.set_ylabel("WikiText-103 perplexity (log scale)")
     ax.legend(fontsize=8)
     fig.tight_layout(); fig.savefig(path, dpi=200); plt.close(fig)
 
 
 def results_table(df, picks, runs_root: Optional[str] = None):
-    """One row per run: step, dev/test accuracy, full perplexity and its change vs. the base model,
-    plus training time and peak memory from <runs_root>/<run_id>/summary.json (if present)."""
+    """One row per run: step, dev/test accuracy, full perplexity, and forgetting as the increase in
+    mean loss per token (nats) over the base model, delta_nll = ln(ppl) - ln(ppl_base); the
+    perplexity ratio is exp(delta_nll). Also training time and peak memory (summary.json) and the
+    GPU and precision used (config.json; runs started before this was recorded show '?')."""
     import pandas as pd
     base = df[df["step"] == 0].groupby("run_id")["ppl_full"].first()
     out = []
     for _, r in picks.iterrows():
-        summ = {}
-        path = os.path.join(runs_root, r["run_id"], "summary.json") if runs_root else ""
-        if path and os.path.exists(path):
-            with open(path) as f:
-                summ = json.load(f)
+        summ, conf = {}, {}
+        if runs_root:
+            for name, d in (("summary.json", summ), ("config.json", conf)):
+                path = os.path.join(runs_root, r["run_id"], name)
+                if os.path.exists(path):
+                    with open(path) as f:
+                        d.update(json.load(f))
         b = base[r["run_id"]]
         out.append({"method": r["label"], "run_id": r["run_id"], "step": int(r["step"]),
                     "dev_acc": r["dev_acc"], "test_acc": r["test_acc"], "ppl_full": r["ppl_full"],
-                    "delta_ppl_pct": 100 * (r["ppl_full"] - b) / b,
+                    "nll_full": math.log(r["ppl_full"]),
+                    "delta_nll": math.log(r["ppl_full"]) - math.log(b),
+                    "ppl_ratio": r["ppl_full"] / b,
                     "train_time_min": round(summ.get("wall_time_s", float("nan")) / 60, 1),
-                    "peak_mem_gb": summ.get("peak_mem_gb", float("nan"))})
+                    "peak_mem_gb": summ.get("peak_mem_gb", float("nan")),
+                    "gpu": conf.get("gpu", "?"), "precision": conf.get("amp_dtype", "?")})
     return pd.DataFrame(out)
 
 
 def summarize_over_seeds(table):
     """Mean and standard deviation per method (std is NaN with one seed)."""
-    cols = ["dev_acc", "test_acc", "ppl_full", "delta_ppl_pct", "train_time_min", "peak_mem_gb"]
+    cols = ["dev_acc", "test_acc", "ppl_full", "nll_full", "delta_nll", "train_time_min", "peak_mem_gb"]
     g = table.groupby("method")[cols]
     return g.mean().round(2).join(g.std().round(2), rsuffix="_std").join(table.groupby("method").size().rename("n_seeds"))
 

@@ -17,7 +17,7 @@ GPU times are estimates; notebook 1 prints the real time per step.
 |---|---|---|
 | Debugging, `TINY_TEST`, `DEBUG_SUBSET` | free Colab GPU, or your own computer (a Mac's GPU is used automatically) | costs nothing |
 | Notebook 1 (sanity checks, baselines, pilot) | free Colab T4 is enough | small models, short runs |
-| E3 runs on Pythia-410M | **GCP Spot VM** with an L4 (Part F) | cheapest, separate capacity pool, and runs resume after a shutdown |
+| E3 runs on Pythia-410M | **GCP Spot VM** with an L4 (Part F; set up and tested) | fastest (~15 min per LoRA run), cheap, and runs resume after a shutdown |
 | Notebook 3 (analysis) | anywhere, no GPU | reads metrics only |
 
 **Interrupted runs resume.** Every 200 steps a run saves its full training state to the bucket. If the
@@ -135,57 +135,199 @@ the commit is also saved in every run's `config.json`, so each result can be tra
   synthetic data and finishes in a few minutes. Every notebook was run end to end this way before delivery;
   the real Pythia runs have not been run yet.
 
-## Part F. Run E3 on a GCP Spot VM (recommended for the 410M runs)
+## Part F. Run the 410M runs on a GCP Spot VM (what worked for seed 1)
 
-Spot VMs draw from a separate, larger capacity pool and cost a fraction of the normal price, but Google
-can stop them at any moment. Our runs resume, so a stop costs at most about 200 steps (a few minutes).
+**Why the setup looks like this.** Our project sits under Columbia's Google Cloud organization, whose policy
+`compute.vmExternalIpAccess` is `denyAll`: no VM (and no Colab Enterprise runtime) may have an external IP.
+That is why the first VM attempt failed (no public IP, so no normal SSH and no internet). The workaround:
 
-1. **Quota.** In the console, **IAM & Admin > Quotas & system limits**, search for **Preemptible NVIDIA L4
-   GPUs** in your region and request at least 1 (3 if you want three VMs in parallel). Also check the global
-   **GPUs (all regions)** quota. If a VM fails with a *quota* error, this is the fix; a *"not enough
-   resources"* error means no stock in that zone (step 3).
-2. **Create the VM** (Compute Engine > VM instances > Create instance):
-   * **Machine configuration:** GPUs > **NVIDIA L4**, machine type **g2-standard-4**.
-   * **OS and storage:** a **Deep Learning VM** image with CUDA (PyTorch preinstalled), **100 GB** balanced
-     disk, and **no snapshot schedule**.
-   * **Advanced > VM provisioning model: Spot**, and **On VM termination: Stop** (so the disk survives).
-   * **Security > Access scopes: Set access for each API > Storage: Read Write** (the default is read-only,
-     which would make copies to the bucket fail).
-   * Pick a region and zone that list L4s:
-     [GPU regions and zones](https://cloud.google.com/compute/docs/gpus/gpu-regions-zones).
-3. **If a zone has no stock, try more zones.** Stock is per zone, so go beyond `us-central1`. Or try
-   **Flex-start**, which queues the request until capacity appears:
-   [provisioning models](https://cloud.google.com/compute/docs/instances/provisioning-models).
-   A bucket in a different region still works; copies are just a bit slower.
-4. **Set up the VM** (click **SSH** next to the VM in the console). If asked to install the NVIDIA driver,
-   say yes. Then:
+| Without an external IP, a VM can't... | Fix (already set up) |
+|---|---|
+| reach GitHub, PyPI, Hugging Face | **Cloud NAT** routers in us-central1, us-west1, us-east1, us-west4, us-east4 (outgoing traffic only) |
+| reach the bucket | **Private Google Access** on the `default` subnet in those regions |
+| be reached by SSH | **IAP tunnel**: firewall rule `allow-iap-ssh` (35.235.240.0/20, tcp:22) + role **IAP-secured Tunnel User** for each of us (granted by the project owner) |
+
+**Quota:** the project allows **1 GPU at a time** (GPUs all regions = 1; 1 preemptible L4 and 1 preemptible
+T4 per region). So one VM, and runs go one after another on it. To run on three VMs in parallel, see F4
+(needs a quota increase first).
+
+**Speed (seed 1, Spot L4 in us-central1-a):** a LoRA run took about 15 minutes (~0.3 s/step). Full fine-tuning is
+slower per step. A Spot L4 costs roughly $0.20-0.45/hour.
+
+All commands below run in **Cloud Shell** (console, `>_` icon top right), unless marked *on the VM*.
+`PROJECT=nlp-group-project-515518` throughout.
+
+### F1. Seeds 2 and 3: restart the existing VM (the usual case)
+
+The VM `lora-vm` (zone **us-central1-a**, L4) is **stopped**, with the repo, packages and fixes still installed.
+
+1. **Start it** (if it says there is no capacity, see F3):
    ```bash
-   nvidia-smi                                   # the L4 should be listed
-   git clone https://github.com/alinazhao4/coms4705-lora-vs-full-ft.git   # private repo: username = your GitHub name, password = your token
+   gcloud compute instances start lora-vm --zone=us-central1-a --project=nlp-group-project-515518
+   ```
+2. **Connect** (wait a minute after starting). Either click **SSH** next to `lora-vm` in **Compute Engine >
+   VM instances**, or from Cloud Shell:
+   ```bash
+   gcloud compute ssh lora-vm --zone=us-central1-a --project=nlp-group-project-515518 --tunnel-through-iap
+   ```
+3. *On the VM:* **get the latest code.** Enter the token in a hidden prompt (paste with **Ctrl+Shift+V** or
+   right-click > Paste; the length printed should be about 93):
+   ```bash
+   cd ~/coms4705-lora-vs-full-ft
+   read -s -p "GitHub token: " GHT; echo; echo "length: ${#GHT}"
+   git pull https://x-access-token:$GHT@github.com/alinazhao4/coms4705-lora-vs-full-ft.git main
+   unset GHT
+   ```
+4. *On the VM:* **start the runs inside tmux.** With 1 GPU they go one after another, all six in one loop:
+   ```bash
+   tmux new -s seeds
+   for s in 2 3; do for r in full lora8 lora64; do
+     python3 train_cli.py --run $r --seed $s --bucket gs://coms4705-lora-vs-full-ft
+   done; done
+   ```
+   * **Agree with the team first** that nobody runs seeds 2/3 on Colab at the same time.
+   * Wait until you see the `step 0` and `step 100` lines of the first run, then leave tmux (see F2).
+   * `train_cli.py` does not print `bucket access OK` (only the notebooks do). To check that uploads work, look
+     for `outputs/runs/410m_full_s2/` in the bucket after its step 200.
+5. **Check progress from Cloud Shell** (no SSH needed); the latest step out of 2042:
+   ```bash
+   gcloud storage cat gs://coms4705-lora-vs-full-ft/outputs/runs/410m_full_s2/metrics.csv | cut -d, -f7 | tail -1
+   ```
+   A run is finished when its folder has `summary.json` (and no `resume/` folder).
+6. **If Google stops the Spot VM mid-run** (the step count stops moving and `gcloud compute instances list`
+   shows `TERMINATED`): start it again (step 1), connect, and rerun the same loop in a new tmux session.
+   Finished runs are skipped and the interrupted one resumes from its last checkpoint.
+7. **When all six runs have `summary.json`:** stop the VM (*on the VM* `sudo shutdown -h now`, or
+   `gcloud compute instances stop lora-vm --zone=us-central1-a --project=nlp-group-project-515518`), then run
+   notebook 3. `gcloud compute ...` commands fail *on the VM* (it may only use the bucket); run them in Cloud Shell.
+
+### F2. tmux in one minute
+
+tmux keeps the training running on the VM after you disconnect.
+* **Leave without stopping it:** just close the SSH tab. That is always safe.
+  (Detaching with **Ctrl-b** then **d** works in the console's SSH window. In Cloud Shell, which runs its own
+  tmux, press **Ctrl-b** twice, then **d**; a single Ctrl-b detaches Cloud Shell instead and shows "Your
+  session was transferred to another browser tab", which is harmless.)
+* **Look at it again:** connect, then `tmux attach -t seeds`. If you get "sessions should be nested with care",
+  you are already inside it.
+* **Never** press Ctrl-c or type `exit` inside the tmux window: that stops the training.
+
+### F3. Create a new VM (if `lora-vm` was deleted, or its zone has no capacity)
+
+1. **Delete the old one** if it exists (quota is 1 GPU):
+   `gcloud compute instances delete lora-vm --zone=us-central1-a --project=nlp-group-project-515518`
+2. **Create a Spot VM, trying zones until one has an L4 (or a T4):**
+   ```bash
+   PROJECT=nlp-group-project-515518
+   FAMILY=pytorch-2-9-cu129-ubuntu-2204-nvidia-580
+   COMMON="--project=$PROJECT --provisioning-model=SPOT --instance-termination-action=STOP --no-address \
+     --image-project=deeplearning-platform-release --image-family=$FAMILY --boot-disk-size=100GB --scopes=storage-rw"
+   for ZONE in us-central1-a us-central1-b us-central1-c us-west1-a us-west1-b us-east1-c us-east1-d us-west4-a us-east4-a us-east4-c; do
+     gcloud compute instances create lora-vm --zone=$ZONE --machine-type=g2-standard-4 $COMMON \
+       && echo "CREATED L4 IN $ZONE" && break
+     gcloud compute instances create lora-vm --zone=$ZONE --machine-type=n1-standard-4 \
+       --accelerator=type=nvidia-tesla-t4,count=1 $COMMON \
+       && echo "CREATED T4 IN $ZONE" && break
+   done
+   ```
+   * "not enough resources": no stock in that zone; the loop moves on. If every zone fails, try later.
+   * "image family not found": list current ones with
+     `gcloud compute images list --project=deeplearning-platform-release --no-standard-images --filter="family~pytorch AND family~cu" --format="value(family)" | sort -u`
+     and use the `ubuntu-2204` one.
+   * Note the zone it prints, and use it instead of `us-central1-a` everywhere in F1.
+   * Only these 5 regions have NAT. For another region, first run (with `REGION=` set):
+     `gcloud compute networks subnets update default --project=$PROJECT --region=$REGION --enable-private-ip-google-access`,
+     `gcloud compute routers create nat-router-$REGION --project=$PROJECT --network=default --region=$REGION`, and
+     `gcloud compute routers nats create nat-config --project=$PROJECT --router=nat-router-$REGION --region=$REGION --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges`.
+3. **Connect** (F1 step 2, with the new zone).
+4. *On the VM:* **one-time setup:**
+   ```bash
+   nvidia-smi                                    # lists the GPU
+   read -s -p "GitHub token: " GHT; echo; echo "length: ${#GHT}"
+   git clone https://x-access-token:$GHT@github.com/alinazhao4/coms4705-lora-vs-full-ft.git
    cd coms4705-lora-vs-full-ft
+   git remote set-url origin https://github.com/alinazhao4/coms4705-lora-vs-full-ft.git   # removes the token
+   unset GHT
    pip install -r requirements.txt
+   sudo python3 -m pip uninstall -y torchaudio   # the image's torchaudio is broken and crashes transformers
+   python3 -c "import torch; from transformers import GPTNeoXForCausalLM; print(torch.__version__, torch.cuda.is_available())"
    ```
-5. **Start a run inside `tmux`**, so it keeps going if your SSH window closes:
-   ```bash
-   tmux new -s run
-   python train_cli.py --run lora8 --seed 1 --bucket gs://coms4705-lora-vs-full-ft
-   ```
-   Detach with `Ctrl-b` then `d`; reattach later with `tmux attach -t run`.
+   The last line must end in `True`. Then continue with F1 step 4.
 
-   **Two ways to split the three runs** (same total cost; never start the same run in two places at once):
-   * **In parallel (fastest; needs 3 GPUs):** each teammate runs ONE command on their own VM, with a
-     different `--run` (`full`, `lora8` or `lora64`), exactly as above.
-   * **In sequence on one VM (needs 1 GPU; about 3x the wall time):** one person runs all three:
-     ```bash
-     for r in full lora8 lora64; do python train_cli.py --run $r --seed 1 --bucket gs://coms4705-lora-vs-full-ft; done
-     ```
-     Rerunning the loop after an interruption skips finished runs and resumes the interrupted one.
-6. **If Google stops the VM,** start it again (**Start** in the console), SSH in, `cd coms4705-lora-vs-full-ft && git pull`, and
-   rerun the same command (or the same loop): finished runs are skipped and the interrupted one resumes.
-   If the zone has no capacity to restart, create a new Spot VM in another zone: the run resumes from the
-   bucket on any machine.
-7. **Stop the VM when no run is going, and delete it when the project is done** (a stopped VM still pays for
-   its disk). Keep the budget alerts from Part A.
+### F4. Three VMs in parallel (ONLY if the GPU quota is raised to 3)
+
+Right now the project allows **one GPU at a time**, so this section does not work yet. Use it only after a
+quota increase is approved. Otherwise use F1 (one VM, all six runs, about 2 hours).
+
+1. **Request the quota** (one person): **IAM & Admin > Quotas & system limits**, search `GPUs (all regions)`,
+   tick it, **Edit quotas**, new value **3**, reason e.g. "course project, 3 parallel fine-tuning runs".
+   Check that it was approved (the limit should read 3.0):
+   ```bash
+   gcloud compute project-info describe --project=nlp-group-project-515518 --flatten=quotas \
+     --format="value(quotas.metric,quotas.limit,quotas.usage)" | grep GPUS_ALL_REGIONS
+   ```
+2. **Make sure all three of us have the SSH role.** The project owner runs this once (or grants
+   **IAP-secured Tunnel User** in **IAM & Admin > IAM**):
+   ```bash
+   for U in lz3153@columbia.edu qw2502@columbia.edu sx2449@columbia.edu; do
+     gcloud projects add-iam-policy-binding nlp-group-project-515518 \
+       --member=user:$U --role=roles/iap.tunnelResourceAccessor --condition=None
+   done
+   ```
+3. **Split by run, one VM per person, each in a DIFFERENT region** (each region allows only 1 Spot L4/T4).
+   Each person runs only their own run, for both seeds, so no run is ever started in two places:
+
+   | Person | VM name | Region (has NAT) | Runs |
+   |---|---|---|---|
+   | Lejia | `lora-vm` (the existing one) | us-central1 | `full` seeds 2, 3 (the slowest, on the VM that is already set up) |
+   | Qi | `lora-vm-qw` | us-west1 | `lora8` seeds 2, 3 |
+   | Shiyuan | `lora-vm-sx` | us-east1 | `lora64` seeds 2, 3 |
+
+   If a region has no stock, use us-west4 or us-east4 instead, as long as no two VMs share a region.
+4. **Lejia:** follow F1 steps 1-3, then run only the full runs:
+   ```bash
+   tmux new -s seeds
+   for s in 2 3; do python3 train_cli.py --run full --seed $s --bucket gs://coms4705-lora-vs-full-ft; done
+   ```
+5. **Qi and Shiyuan: create your own VM** in Cloud Shell. Set your name and region first:
+   ```bash
+   PROJECT=nlp-group-project-515518
+   NAME=lora-vm-qw                                         # or lora-vm-sx
+   ZONES="us-west1-a us-west1-b us-west1-c"                # Shiyuan: "us-east1-b us-east1-c us-east1-d"
+   FAMILY=pytorch-2-9-cu129-ubuntu-2204-nvidia-580
+   COMMON="--project=$PROJECT --provisioning-model=SPOT --instance-termination-action=STOP --no-address \
+     --image-project=deeplearning-platform-release --image-family=$FAMILY --boot-disk-size=100GB --scopes=storage-rw"
+   for ZONE in $ZONES; do
+     gcloud compute instances create $NAME --zone=$ZONE --machine-type=g2-standard-4 $COMMON \
+       && echo "CREATED L4 IN $ZONE" && break
+     gcloud compute instances create $NAME --zone=$ZONE --machine-type=n1-standard-4 \
+       --accelerator=type=nvidia-tesla-t4,count=1 $COMMON \
+       && echo "CREATED T4 IN $ZONE" && break
+   done
+   ```
+   Then connect (`gcloud compute ssh $NAME --zone=YOUR_ZONE --project=$PROJECT --tunnel-through-iap`, or the
+   **SSH** button), do the one-time setup in F3 step 4, and run only your own run:
+   ```bash
+   tmux new -s seeds
+   for s in 2 3; do python3 train_cli.py --run lora8 --seed $s --bucket gs://coms4705-lora-vs-full-ft; done   # Shiyuan: --run lora64
+   ```
+6. **Everything else is as in F1:** check progress in the bucket (F1 step 5), rerun the same loop if Google stops
+   your VM (finished runs are skipped, the interrupted one resumes), and **stop your own VM when your two runs
+   have `summary.json`**. In every command, use your VM's name and zone instead of `lora-vm` / `us-central1-a`.
+7. **When all six runs are done**, one person runs notebook 3.
+
+### F5. Cleaning up at the end of the project
+
+Delete every VM (`gcloud compute instances list --project=nlp-group-project-515518` shows them all; with
+F4 there are three), then the NAT routers:
+```bash
+gcloud compute instances delete lora-vm --zone=us-central1-a --project=nlp-group-project-515518
+for R in us-central1 us-west1 us-east1 us-west4; do
+  gcloud compute routers delete nat-router-$R --region=$R --project=nlp-group-project-515518 --quiet
+done
+gcloud compute routers delete nat-router --region=us-east4 --project=nlp-group-project-515518 --quiet
+```
+A stopped VM still pays for its 100 GB disk (about $0.30/day); the NAT routers cost almost nothing while idle.
 
 **Debugging before spending credits:** on your own computer (Mac GPUs work automatically) or a free Colab GPU:
 ```bash
@@ -203,7 +345,7 @@ changing code, or after a crash; notebook 1's pilot already tested the training 
 
 1. **Notebook 1, once.** Every check prints `PASS`; an assertion stops the notebook if something is wrong.
    It saves the shared SST-2 dev split and `baselines.json` to the bucket.
-2. **The three 410M runs:** on a Spot VM with `train_cli.py` (Part F), or with notebook 2 in three
+2. **The three 410M runs:** on the Spot VM with `train_cli.py` (Part F), or with notebook 2 in three
    sessions: `RUN = "full"`, `"lora8"`, `"lora64"`, all with `SEED = 1`.
    **Agree who runs which `RUN`/`SEED` first:** each run writes only to its own folder in the bucket, so
    different runs never interfere, but two sessions running the *same* run at once would.
@@ -212,8 +354,8 @@ changing code, or after a crash; notebook 1's pilot already tested the training 
 3. **Notebook 3** once all three runs are done (running it earlier is safe: it only uploads its own figures and tables). It writes `results_table.csv`, a LaTeX table for the
    milestone, `figures/training_curves.png`, `figures/learning_vs_forgetting.png` and the backup-rule decision.
 
-After the milestone, rerun notebook 2 with `SEED = 2` and `SEED = 3`; notebook 3 then reports means and
-standard deviations automatically.
+After the milestone, run seeds 2 and 3: on the VM with the loop in Part F1 (all six runs, about 2 hours), or with
+notebook 2 and `SEED = 2` / `SEED = 3`. Notebook 3 then reports means and standard deviations automatically.
 
 ## Settings used (state these in the milestone)
 
