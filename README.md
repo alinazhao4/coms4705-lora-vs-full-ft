@@ -192,7 +192,10 @@ can stop them at any moment. Our runs resume, so a stop costs at most about 200 
 pip install torch -r requirements.txt
 python train_cli.py --run lora8 --model EleutherAI/pythia-160m --debug-subset 512 --max-steps 50 --out ./debug_out
 ```
-In a notebook, set `DEBUG_SUBSET = 512` in notebook 2 instead.
+In a notebook, set `DEBUG_SUBSET = 512` in notebook 2 instead. Debug runs are saved under `outputs/debug/`
+with `_debug512` added to their name, so they never block or mix with the real runs in `outputs/runs/`.
+You only need a debug run before your first real run on a new setup (new Colab session or VM), after
+changing code, or after a crash; notebook 1's pilot already tested the training code on a real model.
 
 ---
 

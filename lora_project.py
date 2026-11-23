@@ -111,6 +111,29 @@ def _bucket_path_exists(uri: str) -> bool:
     return res is not None and res.returncode == 0
 
 
+def check_bucket_access(bucket_uri: Optional[str]) -> bool:
+    """Write, read back and delete a tiny test file, so access problems show up in the first minute."""
+    if not bucket_uri:
+        return True
+    import socket, tempfile
+    name = f"_access_check_{socket.gethostname()}_{int(time.time())}.txt"
+    uri = bucket_uri.rstrip("/") + "/" + name
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        f.write("ok")
+        local = f.name
+    up = _run_storage(["cp", local, uri])
+    ok = up is not None and up.returncode == 0
+    if ok:
+        _run_storage(["rm", uri])
+        print(f"bucket access OK: can write to {bucket_uri}")
+    else:
+        err = up.stderr[-600:] if up is not None else "no gcloud/gsutil found"
+        print(f"WARNING: CANNOT WRITE TO {bucket_uri}. Outputs would stay only on this runtime.\n"
+              f"Fix this before running anything long (permission, sign-in or bucket name):\n{err}")
+    os.remove(local)
+    return ok
+
+
 def pull_from_bucket(bucket_uri: Optional[str], local_dir: str, include_checkpoints: bool = False) -> None:
     """Copy bucket_uri (gs://...) into local_dir. Skips .pt checkpoint files unless asked."""
     if not bucket_uri:
@@ -583,6 +606,8 @@ class RunConfig:
             size = self.model_name.split("-")[-1]
             tag = "full" if self.method == "full" else f"lora{self.rank}"
             self.run_id = f"{size}_{tag}_s{self.seed}"
+            if self.debug_subset:   # never share a name (or "finished" marker) with the real run
+                self.run_id += f"_debug{self.debug_subset}"
 
 
 METRIC_COLUMNS = ["run_id", "model", "method", "rank", "seed", "lr", "step", "train_loss",
@@ -728,6 +753,10 @@ def train_run(cfg: RunConfig) -> str:
         if os.path.exists(metrics_path):
             m = pd.read_csv(metrics_path, keep_default_na=False)
             m[m["step"].astype(int) <= start_step].to_csv(metrics_path, index=False)
+        else:
+            print(f"WARNING: resuming without metrics.csv; rows for steps 0-{start_step} are missing")
+            with open(metrics_path, "w", newline="") as f:
+                csv.writer(f).writerow(METRIC_COLUMNS)
         print(f"[{cfg.run_id}] RESUMING from step {start_step} of {total_steps}")
     else:
         with open(metrics_path, "w", newline="") as f:

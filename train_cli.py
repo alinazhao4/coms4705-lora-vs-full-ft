@@ -51,9 +51,10 @@ def main():
     if args.tiny:
         extra = dict(eval_every=20, ppl_every=20, ckpt_every=20, warmup_steps=10, batch_size=16)
         settings["lr"] = 1e-3 if settings["method"] == "full" else 5e-3
+    sub = "debug" if args.debug_subset else "runs"   # debug runs never mix with real ones
     cfg = lp.RunConfig(model_name="tiny" if args.tiny else args.model, seed=args.seed,
-                       out_root=os.path.join(args.out, "runs"), split_dir=args.out,
-                       bucket=out_bucket and out_bucket + "/runs", fake_data=args.tiny,
+                       out_root=os.path.join(args.out, sub), split_dir=args.out,
+                       bucket=out_bucket and out_bucket + "/" + sub, fake_data=args.tiny,
                        max_steps=args.max_steps, debug_subset=args.debug_subset,
                        overwrite=args.overwrite, **settings, **extra)
     print(cfg)
