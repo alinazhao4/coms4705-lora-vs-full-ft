@@ -84,40 +84,61 @@ def peak_memory_gb() -> float:
     return 0.0
 
 
+def _storage_cli() -> Optional[List[str]]:
+    """'gcloud storage' (fast checksums) if available, else the older 'gsutil'; None if neither."""
+    import shutil
+    if shutil.which("gcloud"):
+        return ["gcloud", "storage"]
+    if shutil.which("gsutil"):
+        return ["gsutil", "-q"]
+    return None
+
+
+def _run_storage(args: List[str]):
+    """Run a storage command ('rsync', 'cp', 'ls', 'rm' + arguments). Returns CompletedProcess or None."""
+    cli = _storage_cli()
+    if cli is None:
+        print("warning: neither gcloud nor gsutil found; nothing is copied to or from the bucket")
+        return None
+    if cli[0] == "gsutil" and args[0] == "rsync":
+        args = ["-m", "rsync", "-r"] + [a for a in args[1:] if a != "--recursive"]
+        args = [("-x" if a == "--exclude" else a) for a in args]
+    return subprocess.run(cli + args, check=False, capture_output=True, text=True)
+
+
+def _bucket_path_exists(uri: str) -> bool:
+    res = _run_storage(["ls", uri])
+    return res is not None and res.returncode == 0
+
+
 def pull_from_bucket(bucket_uri: Optional[str], local_dir: str, include_checkpoints: bool = False) -> None:
     """Copy bucket_uri (gs://...) into local_dir. Skips .pt checkpoint files unless asked."""
     if not bucket_uri:
         return
     os.makedirs(local_dir, exist_ok=True)
-    cmd = ["gsutil", "-m", "-q", "rsync", "-r"]
+    if not _bucket_path_exists(bucket_uri):
+        print(f"note: nothing in {bucket_uri} yet (normal on a first run)")
+        return
+    args = ["rsync", bucket_uri, local_dir, "--recursive"]
     if not include_checkpoints:
-        cmd += ["-x", r".*\.pt$"]
-    try:
-        res = subprocess.run(cmd + [bucket_uri, local_dir], check=False, capture_output=True, text=True)
-        if res.returncode != 0 and "No URLs matched" not in res.stderr and "does not exist" not in res.stderr:
-            print(f"WARNING: copying from {bucket_uri} FAILED (check bucket name and access):\n"
-                  + res.stderr[-500:])
-    except FileNotFoundError:
-        print("warning: gsutil not found; outputs are NOT being copied from the bucket")
+        args += ["--exclude", r".*\.pt$"]
+    res = _run_storage(args)
+    if res is not None and res.returncode != 0:
+        print(f"WARNING: copying from {bucket_uri} FAILED (check bucket name and access):\n" + res.stderr[-500:])
 
 
 def fetch_file_from_bucket(uri: str, local_path: str) -> bool:
     """Copy one file from the bucket if it exists. Returns True if copied."""
-    try:
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        res = subprocess.run(["gsutil", "-q", "cp", uri, local_path], capture_output=True, text=True)
-        return res.returncode == 0
-    except FileNotFoundError:
+    if not _bucket_path_exists(uri):
         return False
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    res = _run_storage(["cp", uri, local_path])
+    return res is not None and res.returncode == 0
 
 
 def remove_from_bucket(uri: Optional[str]) -> None:
-    if not uri:
-        return
-    try:
-        subprocess.run(["gsutil", "-q", "rm", uri], capture_output=True, text=True)
-    except FileNotFoundError:
-        pass
+    if uri and _bucket_path_exists(uri):
+        _run_storage(["rm", uri])
 
 
 def push_outputs(out_dir: str, bucket_uri: Optional[str], rel_paths: List[str]) -> None:
@@ -134,30 +155,21 @@ def push_outputs(out_dir: str, bucket_uri: Optional[str], rel_paths: List[str]) 
         if not os.path.exists(src):
             print(f"note: {src} does not exist, not uploaded")
             continue
-        cmd = (["gsutil", "-m", "-q", "rsync", "-r", src, dest] if os.path.isdir(src)
-               else ["gsutil", "-q", "cp", src, dest])
-        try:
-            res = subprocess.run(cmd, check=False, capture_output=True, text=True)
-            if res.returncode != 0:
-                print(f"WARNING: uploading {rel} to {dest} FAILED:\n" + res.stderr[-500:])
-        except FileNotFoundError:
-            print("warning: gsutil not found; outputs are NOT being copied to the bucket")
-            return
+        args = ["rsync", src, dest, "--recursive"] if os.path.isdir(src) else ["cp", src, dest]
+        res = _run_storage(args)
+        if res is not None and res.returncode != 0:
+            print(f"WARNING: uploading {rel} to {dest} FAILED:\n" + res.stderr[-500:])
 
 
 def sync_to_bucket(local_dir: str, bucket_uri: Optional[str]) -> None:
-    """Copy outputs to a Cloud Storage bucket (gs://...). No-op if bucket_uri is None."""
+    """Copy local_dir to <bucket_uri>/<name of local_dir>. No-op if bucket_uri is None."""
     if not bucket_uri:
         return
     dest = bucket_uri.rstrip("/") + "/" + os.path.basename(os.path.normpath(local_dir))
-    try:
-        res = subprocess.run(["gsutil", "-m", "-q", "rsync", "-r", local_dir, dest], check=False,
-                             capture_output=True, text=True)
-        if res.returncode != 0:
-            print(f"WARNING: copying outputs to {dest} FAILED; they exist only on this runtime "
-                  f"(check bucket name and access):\n" + res.stderr[-500:])
-    except FileNotFoundError:
-        print("warning: gsutil not found; outputs are NOT being copied to the bucket")
+    res = _run_storage(["rsync", local_dir, dest, "--recursive"])
+    if res is not None and res.returncode != 0:
+        print(f"WARNING: copying outputs to {dest} FAILED; they exist only on this runtime "
+              f"(check bucket name and access):\n" + res.stderr[-500:])
 
 
 # ---------------------------------------------------------------------------
