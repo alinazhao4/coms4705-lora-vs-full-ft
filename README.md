@@ -406,3 +406,45 @@ We do not use `peft`.
   if you really want to redo it.
 * **Overfit test fails:** a method that cannot learn 64 examples in 100 steps means a training bug;
   do not start the 410M runs until it passes.
+
+---
+
+## After the milestone: learning-rate sweep, forgetting decomposition and RQ2
+
+New files: `lr_sweep_analysis.py`, `rq2.py`. Changed: `train_cli.py` (`--sweep`), `lora_project.py`
+(run names can carry the lr; matching can group by method + lr). Main runs and notebook 3 are unchanged.
+
+**1. Learning-rate sweep (seed 1, on the VM, in tmux).** `--sweep` puts the lr in the run name
+(e.g. `410m_lora64_lr2e-05_s1`) and saves under `outputs/lr_sweep/`, so it never touches the main runs.
+Full fine-tuning sweep runs save no checkpoints (only metrics are needed); LoRA ones do.
+```bash
+for c in "lora64 2e-5" "lora64 5e-5" "lora64 1e-4" "lora8 2e-5" "lora8 1e-4" "full 1e-5" "full 5e-6"; do
+  set -- $c
+  python3 train_cli.py --run $1 --lr $2 --sweep --seed 1 --bucket gs://coms4705-lora-vs-full-ft
+done
+```
+Then (CPU is enough, e.g. Cloud Shell or the VM): `python3 lr_sweep_analysis.py --bucket gs://coms4705-lora-vs-full-ft`.
+It combines the sweep with the seed-1 main runs (lr 2e-5 full, 2e-4 LoRA) and reports forgetting at
+matched accuracy for every (method, lr): at the main experiment's T and at a common T over the sweep.
+Configurations that never reach T are listed as unmatched. Output: `outputs/lr_sweep_analysis/`.
+
+**2. Forgetting decomposition and RQ2 (GPU, no training).** `python3 rq2.py --bucket gs://coms4705-lora-vs-full-ft`
+runs every step on the base model, a random-init Pythia-410M (probe baseline) and each main run's
+matched checkpoint (same rule as notebook 3). Rerun the same command after an interruption: finished
+models are skipped. Useful options: `--steps decomp` (one step only), `--layers all` (probe all 24
+layers instead of 1, 6, 12, 18, 24), `--which final` (final checkpoints, saved to `outputs/rq2_final/`),
+`--reg l1`. Output: `outputs/rq2/`:
+
+| File | Content |
+|---|---|
+| `decomposition_summary.csv` | ppl, mean probability on the two label tokens, share of positions where a label token is the top prediction, ppl with the label tokens removed and renormalised, and the share of the loss increase that comes from the label tokens |
+| `pos_probe.csv`, `pos_probe_per_tag.csv` | UD EWT UPOS probe and control-task accuracy per layer (selectivity = difference), per-tag accuracy |
+| `cka.csv` | linear CKA with the base model at every layer (512 WikiText-103 validation passages x 128 tokens) |
+| `weights.csv` | per matrix: ||W - W0||_F, relative norm, stable rank of the update, intruder counts (top 10 singular vectors, eps 0.5-0.9, left and right) |
+| `per_layer.csv`, `correlations_*.csv` | Spearman correlations across layers (per run, then mean over seeds) |
+| `figures/rq2_layers.png` | per-layer plots |
+
+Notes for the write-up: hidden_states index 24 is after the final layer norm; full fine-tuning
+checkpoints are bf16, so their update is measured against bf16(W0) (`bf16_noise_fro` is the rounding
+floor); with 5 probed layers a Spearman correlation with the probe drop has only 5 points.
+Test offline: `python3 train_cli.py --tiny --run lora8 --out ./t` (etc.), then `python3 rq2.py --tiny --out ./t`.

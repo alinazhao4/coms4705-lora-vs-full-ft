@@ -604,6 +604,7 @@ class RunConfig:
     overwrite: bool = False           # rerun a run that already finished
     debug_subset: Optional[int] = None  # e.g. 512: tiny slices of the data for quick debugging
     fake_data: bool = False           # synthetic data for offline tests
+    lr_in_name: bool = False          # learning-rate sweep: put the lr in run_id (410m_lora64_lr2e-05_s1)
     run_id: str = field(default="")
 
     def __post_init__(self):
@@ -612,6 +613,8 @@ class RunConfig:
         if not self.run_id:
             size = self.model_name.split("-")[-1]
             tag = "full" if self.method == "full" else f"lora{self.rank}"
+            if self.lr_in_name:   # sweep runs never share a name with the main runs
+                tag += f"_lr{self.lr:.0e}"
             self.run_id = f"{size}_{tag}_s{self.seed}"
             if self.debug_subset:   # never share a name (or "finished" marker) with the real run
                 self.run_id += f"_debug{self.debug_subset}"
@@ -1025,6 +1028,7 @@ def load_metrics(runs_root: str):
         raise FileNotFoundError(f"no metrics.csv under {runs_root}")
     df = pd.concat(frames, ignore_index=True)
     df["label"] = np.where(df["method"] == "full", "Full fine-tuning", "LoRA r=" + df["rank"].astype(str))
+    df["label_lr"] = df["label"] + ", lr=" + df["lr"].map(lambda x: f"{x:.0e}")   # for the lr sweep
     return df
 
 
@@ -1033,16 +1037,20 @@ def checkpoint_rows(df):
     return df[df["test_acc"].notna() & (df["step"] > 0)]
 
 
-def select_matched_checkpoints(df, tolerance: float = 1.0):
-    """Common target T = lowest of the methods' best dev accuracies (each averaged over seeds).
+def select_matched_checkpoints(df, tolerance: float = 1.0, group: str = "label",
+                               T: Optional[float] = None):
+    """Common target T = lowest of the groups' best dev accuracies (each averaged over seeds).
+    A group is a method (group="label") or, for the lr sweep, a method + learning rate
+    (group="label_lr"). Pass T to use a fixed target instead.
 
     For each run, pick the EARLIEST saved checkpoint whose dev accuracy is within `tolerance`
     points of T (i.e. >= T - tolerance). Returns (T, DataFrame with one row per run).
     """
     import pandas as pd
     ck = checkpoint_rows(df)
-    best_per_run = ck.groupby(["label", "run_id"])["dev_acc"].max()
-    T = best_per_run.groupby("label").mean().min()
+    if T is None:
+        best_per_run = ck.groupby([group, "run_id"])["dev_acc"].max()
+        T = best_per_run.groupby(group).mean().min()
     picks = []
     for run_id, g in ck.sort_values("step").groupby("run_id"):
         ok = g[g["dev_acc"] >= T - tolerance]
@@ -1116,7 +1124,7 @@ def plot_learning_vs_forgetting(df, path: str):
     fig.tight_layout(); fig.savefig(path, dpi=200); plt.close(fig)
 
 
-def results_table(df, picks, runs_root: Optional[str] = None):
+def results_table(df, picks, runs_root: Optional[str] = None, group: str = "label"):
     """One row per run: step, dev/test accuracy, full perplexity, and forgetting as the increase in
     mean loss per token (nats) over the base model, delta_nll = ln(ppl) - ln(ppl_base); the
     perplexity ratio is exp(delta_nll). Also training time and peak memory (summary.json) and the
@@ -1133,7 +1141,7 @@ def results_table(df, picks, runs_root: Optional[str] = None):
                     with open(path) as f:
                         d.update(json.load(f))
         b = base[r["run_id"]]
-        out.append({"method": r["label"], "run_id": r["run_id"], "step": int(r["step"]),
+        out.append({"method": r[group], "run_id": r["run_id"], "step": int(r["step"]),
                     "dev_acc": r["dev_acc"], "test_acc": r["test_acc"], "ppl_full": r["ppl_full"],
                     "nll_full": math.log(r["ppl_full"]),
                     "delta_nll": math.log(r["ppl_full"]) - math.log(b),
