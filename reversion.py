@@ -74,7 +74,7 @@ def variant_params(variant: str, names: List[str], n_layers: int) -> List[str]:
         k = min(int(variant[4:-3]), n_layers)
         prefixes = [block(i) for i in range(n_layers - k, n_layers)] + [ln]
     elif variant == "embed_out":
-        prefixes = ["embed_out."]
+        prefixes = ["embed_out.", "lm_head."]          # name differs across transformers versions
     elif variant == "keep_last_ln":
         kept = (block(last), ln)
         return [n for n in names if not n.startswith(kept)]
