@@ -8,6 +8,9 @@ Examples
   # learning-rate sweep (seed 1): the lr goes into the run name, outputs go to outputs/lr_sweep/
   python train_cli.py --run lora64 --lr 2e-5 --sweep --bucket gs://<bucket>
 
+  # ablation (outputs/ablations/): loss on the two label logits only
+  python train_cli.py --run full --loss label2 --seed 1 --bucket gs://<bucket>
+
   # quick debugging on a laptop (Mac MPS) or a free Colab GPU: small slices of the data
   python train_cli.py --run lora8 --model EleutherAI/pythia-160m --debug-subset 512 --max-steps 50
 
@@ -41,6 +44,9 @@ def main():
     ap.add_argument("--save-checkpoints", choices=["auto", "yes", "no"], default="auto",
                     help="auto: always for main runs; for sweep runs only LoRA (full checkpoints are "
                          "0.8 GB each and the sweep only needs the logged metrics)")
+    ap.add_argument("--loss", choices=["lm", "label2"], default="lm",
+                    help="label2: 2-way softmax over the two label logits instead of full-vocabulary "
+                         "cross-entropy (ablation; saved under outputs/ablations/, name gets _label2)")
     ap.add_argument("--tiny", action="store_true", help="tiny random model + synthetic data (tests)")
     ap.add_argument("--overwrite", action="store_true", help="redo a run that already finished")
     args = ap.parse_args()
@@ -62,7 +68,9 @@ def main():
         settings["lr"] = 1e-3 if settings["method"] == "full" else 5e-3
     if args.lr is not None:
         settings["lr"] = args.lr
-    sub = "debug" if args.debug_subset else ("lr_sweep" if args.sweep else "runs")   # never mix
+    ablation = args.loss != "lm"
+    sub = "debug" if args.debug_subset else ("lr_sweep" if args.sweep else
+                                              ("ablations" if ablation else "runs"))   # never mix
     if args.save_checkpoints == "auto":
         save_ckpt = not (args.sweep and settings["method"] == "full")
     else:
@@ -72,6 +80,7 @@ def main():
                        bucket=out_bucket and out_bucket + "/" + sub, fake_data=args.tiny,
                        max_steps=args.max_steps, debug_subset=args.debug_subset,
                        overwrite=args.overwrite, lr_in_name=args.sweep, save_checkpoints=save_ckpt,
+                       loss=args.loss,
                        **settings, **extra)
     print(cfg)
     lp.train_run(cfg)

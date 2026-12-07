@@ -1,8 +1,8 @@
 """Layer reversion: a causal test of WHERE the forgetting lives (no retraining).
 
 RQ2 found that the representations change only at the very end of the network (CKA drops only at the
-final layer), and the forgetting decomposition found that about 2/3 of the WikiText-103 loss increase
-comes from probability mass moved onto the two label tokens. Both are correlations. Here we test them
+final layer), and the forgetting decomposition found that 58-68% of the WikiText-103 loss increase
+(full fine-tuning and LoRA r=64; less for r=8) comes from probability mass moved onto the two label tokens. Both are correlations. Here we test them
 directly: take each fine-tuned model at its MATCHED checkpoint, copy the PRETRAINED weights back into one
 part of it, and measure again
 
@@ -22,9 +22,19 @@ Variants (parameter names are those of GPTNeoXForCausalLM; LoRA models are merge
   last_block_ln    revert the last block and the final layer norm
   last2_ln         revert the last two blocks and the final layer norm
   last4_ln         revert the last four blocks and the final layer norm
+  last8_ln, last12_ln   the same for the last 8 / 12 blocks (any last<k>_ln works)
   embed_out        revert the output (unembedding) matrix; only full FT changes it
   keep_last_ln     revert everything EXCEPT the last block and the final layer norm
   block_<i>        revert block i only (with --per-block, i = 0..L-1)
+
+With --no-merge, LoRA models are kept unmerged (as during training, see rq2.load_spec): reverting a
+module then means setting its lora_B to zero (its frozen W0 already is the pretrained weight).
+
+If <out>/rq2/weights.csv exists (rq2.py --steps weights), the summary step also writes
+dW_vs_recovery_per_run.csv / _summary.csv: Spearman correlation across the blocks between each block's
+relative weight change ||dW||_F / ||W0||_F and the share of forgetting that reverting that block alone
+removes (needs --per-block). A negative value means the blocks that changed most are NOT the ones that
+carry the forgetting.
 
 A variant whose reverted parameters are identical to the base model (for example embed_out for LoRA,
 which never touches it) is not evaluated again: its row copies the ft row and has identical=True.
@@ -35,6 +45,8 @@ a Spot shutdown just rerun the same command. Results go to <out>/reversion/ and 
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft                       # seed 1, all methods
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3         # all seeds
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft --per-block           # + every single block
+  # what the report uses: all seeds, every single block, LoRA unmerged
+  python reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3 --per-block --no-merge
   python reversion.py --tiny --out ./test_out                                      # offline test
 """
 from __future__ import annotations
@@ -51,8 +63,8 @@ import torch
 import lora_project as lp
 import rq2
 
-MAIN_VARIANTS = ["ft", "final_ln", "last_block", "last_block_ln", "last2_ln", "last4_ln", "embed_out",
-                 "keep_last_ln"]
+MAIN_VARIANTS = ["ft", "final_ln", "last_block", "last_block_ln", "last2_ln", "last4_ln", "last8_ln",
+                 "last12_ln", "embed_out", "keep_last_ln"]
 
 
 def variant_params(variant: str, names: List[str], n_layers: int) -> List[str]:
@@ -83,6 +95,40 @@ def variant_params(variant: str, names: List[str], n_layers: int) -> List[str]:
     else:
         raise ValueError(f"unknown variant {variant}")
     return [n for n in names if n.startswith(tuple(prefixes))]
+
+
+def revert_value(name: str, ft_value: torch.Tensor, base_state: Dict[str, torch.Tensor]) -> torch.Tensor:
+    """The pretrained value of a parameter. For an unmerged LoRA model: lora_B -> 0 (the adapter adds
+    nothing), lora_A unchanged (irrelevant once B = 0), '<module>.base.weight' -> the base weight."""
+    if name.endswith("lora_B"):
+        return torch.zeros_like(ft_value)
+    if name.endswith("lora_A"):
+        return ft_value
+    return base_state[name.replace(".base.", ".")].to(ft_value.dtype)
+
+
+def dw_vs_recovery(per_run: pd.DataFrame, weights_csv: str):
+    """Spearman correlation across blocks: relative weight change vs. single-block recovered share."""
+    w = pd.read_csv(weights_csv)
+    w = w.assign(d2=w["dW_fro"] ** 2, w2=w["W0_fro"] ** 2).groupby(["run_id", "layer_block"])[["d2", "w2"]].sum()
+    w["dW_rel"] = (w["d2"] / w["w2"]) ** 0.5
+    r = per_run[per_run["variant"].str.fullmatch(r"block_\d+")].copy()
+    if r.empty:
+        return None, None
+    r["layer_block"] = r["variant"].str[6:].astype(int)
+    m = r.merge(w[["dW_rel"]].reset_index(), on=["run_id", "layer_block"])
+    rows = []
+    for run_id, g in m.groupby("run_id"):
+        rk = lambda x: g[x].rank()
+        rows.append({"run_id": run_id, "label": g["label"].iloc[0], "seed": g["seed"].iloc[0],
+                     "n_blocks": len(g),
+                     "spearman_dW_vs_recovery": rk("dW_rel").corr(rk("recovered_share")),
+                     "spearman_depth_vs_recovery": rk("layer_block").corr(rk("recovered_share")),
+                     "spearman_depth_vs_dW": rk("layer_block").corr(rk("dW_rel"))})
+    pr = pd.DataFrame(rows)
+    cols = ["spearman_dW_vs_recovery", "spearman_depth_vs_recovery", "spearman_depth_vs_dW"]
+    g = pr.groupby("label")[cols]
+    return pr, g.mean().join(g.std().add_suffix("_std")).join(g.size().rename("n_seeds")).reset_index()
 
 
 @torch.no_grad()
@@ -123,6 +169,8 @@ def main():
     ap.add_argument("--per-block", action="store_true", help="also revert every single block on its own")
     ap.add_argument("--tolerance", type=float, default=1.0)
     ap.add_argument("--ppl-max-tokens", type=int, default=None, help="cut WikiText test (quick look / tests)")
+    ap.add_argument("--no-merge", action="store_true",
+                    help="keep LoRA unmerged (as during training): ft rows then match metrics.csv")
     ap.add_argument("--tiny", action="store_true", help="offline test with the tiny model and fake data")
     args = ap.parse_args()
 
@@ -183,7 +231,8 @@ def main():
         if not todo:
             continue
         print(f"== {spec['run_id']} (step {spec['step']}): {todo}")
-        model, _, cfg, ckpt = rq2.load_spec(spec, model_name, args.out, bucket, device)
+        model, _, cfg, ckpt = rq2.load_spec(spec, model_name, args.out, bucket, device,
+                                            merge=not args.no_merge)
         params = dict(model.named_parameters())
         names = list(params)
         ft_state = {k: v.detach().cpu().clone() for k, v in params.items()}
@@ -202,12 +251,13 @@ def main():
                 print(f"  {v}: no such parameters, skipped")
                 done.add((spec["run_id"], v))
                 continue
-            if all(torch.equal(ft_state[n], base_state[n].to(ft_state[n].dtype)) for n in rev):
+            target = {n: revert_value(n, ft_state[n], base_state) for n in rev}
+            if all(torch.equal(ft_state[n], target[n]) for n in rev):
                 append({**ft_row, **meta, "variant": v, "n_reverted": len(rev), "identical": True})
                 continue
             with torch.no_grad():
                 for n in rev:
-                    params[n].copy_(base_state[n].to(params[n].dtype))
+                    params[n].copy_(target[n])
             append({**meta, "variant": v, "n_reverted": len(rev), "identical": False,
                     **evaluate(model, wiki, label_ids, batcher, data, device)})
             with torch.no_grad():                                        # back to the fine-tuned weights
@@ -231,6 +281,16 @@ def main():
                 "mean_p_label", "dev_acc", "test_acc", "dev_acc_drop"]
         print("\n== layer reversion (mean over seeds; delta_nll in nats vs. base) ==\n"
               + summary[show].round(3).to_string(index=False))
+        wcsv = os.path.join(args.out, "rq2", "weights.csv")
+        if not os.path.exists(wcsv) and bucket:
+            lp.fetch_file_from_bucket(f"{bucket}/rq2/weights.csv", wcsv)
+        if os.path.exists(wcsv):
+            pr, sm = dw_vs_recovery(per_run, wcsv)
+            if pr is not None:
+                pr.to_csv(os.path.join(res, "dW_vs_recovery_per_run.csv"), index=False)
+                sm.to_csv(os.path.join(res, "dW_vs_recovery_summary.csv"), index=False)
+                print("\n== Spearman across blocks: weight change vs. single-block recovery ==\n"
+                      + sm.round(3).to_string(index=False))
     if bucket:
         lp.push_outputs(os.path.dirname(res), bucket, ["reversion"])
     print("saved to", res)

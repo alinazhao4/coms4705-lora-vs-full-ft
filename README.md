@@ -453,11 +453,29 @@ Test offline: `python3 train_cli.py --tiny --run lora8 --out ./t` (etc.), then `
 is a causal test of where the forgetting lives. For each main run's matched checkpoint (seed 1 by
 default, `--seeds 1,2,3` for all), it copies the pretrained weights back into one part of the model and
 measures WikiText-103 ppl (with the decomposition above) and SST-2 dev/test accuracy again. Variants:
-`final_ln`, `last_block`, `last_block_ln`, `last2_ln`, `last4_ln`, `embed_out` (only full FT changes it),
+`final_ln`, `last_block`, `last_block_ln`, `last2_ln`, `last4_ln`, `last8_ln`, `last12_ln`, `embed_out` (only full FT changes it),
 `keep_last_ln` (revert everything except the last block and final LN), and with `--per-block` every
 single block. Each (run, variant) pair is saved as soon as it is done, so rerun the same command after an
 interruption. One evaluation is a full WikiText-103 test pass, so seed 1 with the default variants is
 about 3 x 8 passes. Output: `outputs/reversion/`: `reversion.csv` (raw), `reversion_per_run.csv`, and
 `reversion_summary.csv` (mean over seeds: `delta_nll` vs. base, `recovered_share` = share of the run's
 forgetting removed by the reversion, accuracy and accuracy drop vs. the unreverted model).
+The report's numbers (3 seeds, every block, LoRA kept unmerged so the `ft` rows match `metrics.csv`):
+`python3 reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3 --per-block --no-merge`.
+If `outputs/rq2/weights.csv` exists, it also writes `dW_vs_recovery_summary.csv`: the Spearman
+correlation, across blocks, between a block's relative weight change and the forgetting that reverting
+that block alone removes.
 Test offline: `python3 reversion.py --tiny --out ./t` after the tiny training runs.
+
+**4. Label-only loss ablation (GPU, training).** `--loss label2` trains with a 2-way softmax over the
+' negative' / ' positive' logits instead of cross-entropy over the whole vocabulary (accuracy is
+measured exactly as before; default learning rates). Runs are saved under `outputs/ablations/` with a
+`_label2` suffix, so they never touch the main runs. Does the "label words everywhere" bias go away?
+
+    for r in full lora64 lora8; do
+      python3 train_cli.py --run $r --loss label2 --seed 1 --bucket gs://coms4705-lora-vs-full-ft
+    done
+    python3 ablation_analysis.py --bucket gs://coms4705-lora-vs-full-ft --decomp
+
+`ablation_analysis.py` matches every ablation run at the main experiment's T and writes
+`outputs/ablation_analysis/` (`matched_summary.csv`, and with `--decomp` the label-token decomposition).

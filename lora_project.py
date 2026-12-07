@@ -605,6 +605,8 @@ class RunConfig:
     debug_subset: Optional[int] = None  # e.g. 512: tiny slices of the data for quick debugging
     fake_data: bool = False           # synthetic data for offline tests
     lr_in_name: bool = False          # learning-rate sweep: put the lr in run_id (410m_lora64_lr2e-05_s1)
+    loss: str = "lm"                  # "lm": cross-entropy over the whole vocabulary at the label position
+                                      # "label2": 2-way softmax over the ' negative' / ' positive' logits only
     run_id: str = field(default="")
 
     def __post_init__(self):
@@ -615,6 +617,8 @@ class RunConfig:
             tag = "full" if self.method == "full" else f"lora{self.rank}"
             if self.lr_in_name:   # sweep runs never share a name with the main runs
                 tag += f"_lr{self.lr:.0e}"
+            if self.loss != "lm":     # ablations never share a name with the main runs either
+                tag += f"_{self.loss}"
             self.run_id = f"{size}_{tag}_s{self.seed}"
             if self.debug_subset:   # never share a name (or "finished" marker) with the real run
                 self.run_id += f"_debug{self.debug_subset}"
@@ -637,6 +641,25 @@ def build_model_for_run(cfg: RunConfig, device=None):
     else:
         raise ValueError(f"unknown method {cfg.method}")
     return model.to(device), tok
+
+
+def training_loss(model, b, cfg: RunConfig, label_ids: Dict[int, int]) -> torch.Tensor:
+    """cfg.loss == 'lm': the usual next-token cross-entropy over the whole vocabulary, on the label
+    token only (labels are -100 elsewhere). cfg.loss == 'label2': the same position, but a 2-way
+    softmax over the two label logits, so no gradient pushes probability onto ' positive' /
+    ' negative' at the expense of the rest of the vocabulary. Accuracy is measured the same way."""
+    if cfg.loss == "lm":
+        return model(**b).loss
+    if cfg.loss != "label2":
+        raise ValueError(f"unknown loss {cfg.loss}")
+    logits = model(input_ids=b["input_ids"], attention_mask=b["attention_mask"]).logits
+    lab = b["labels"]
+    pos = (lab != -100).int().argmax(1)                 # position of the label token in each row
+    rows = torch.arange(lab.size(0), device=lab.device)
+    neg_id, pos_id = label_ids[0], label_ids[1]
+    two = logits[rows, pos - 1][:, [neg_id, pos_id]].float()   # position t-1 predicts token t
+    y = (lab[rows, pos] == pos_id).long()
+    return F.cross_entropy(two, y)
 
 
 def save_checkpoint(model, cfg: RunConfig, path: str) -> None:
@@ -815,7 +838,7 @@ def train_run(cfg: RunConfig) -> str:
             rows = [train_rows[j] for j in order[i * cfg.batch_size: (i + 1) * cfg.batch_size]]
             b = {k: v.to(device) for k, v in batcher.train_batch(rows).items()}
             with autocast(device):
-                loss = model(**b).loss
+                loss = training_loss(model, b, cfg, label_ids)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             opt.step()

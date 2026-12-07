@@ -89,8 +89,12 @@ def checkpoint_path(out_dir: str, bucket: Optional[str], run_id: str, step: int)
     return local
 
 
-def load_spec(spec, model_name, out_dir, bucket, device):
-    """Returns (model in eval mode with LoRA merged, tokenizer, cfg or None, checkpoint path or None)."""
+def load_spec(spec, model_name, out_dir, bucket, device, merge: bool = True):
+    """Returns (model in eval mode with LoRA merged, tokenizer, cfg or None, checkpoint path or None).
+
+    merge=False keeps LoRA as separate A, B (y = W0 x + scale * B A x). Under bf16 autocast that is
+    exactly how the model was evaluated during training; merging first rounds W0 + scale*BA to bf16,
+    which loses part of the small update and shifts delta_nll by up to ~0.04 nats for LoRA."""
     if spec["kind"] == "base":
         m, tok = lp.load_model_and_tokenizer(model_name)
         return m.to(device).eval(), tok, None, None
@@ -104,7 +108,7 @@ def load_spec(spec, model_name, out_dir, bucket, device):
     cfg = lp.run_config_from_dir(os.path.join(out_dir, "runs", spec["run_id"]))
     path = checkpoint_path(out_dir, bucket, spec["run_id"], spec["step"])
     m, tok = lp.load_checkpoint(cfg, path, device)
-    if cfg.method == "lora":
+    if cfg.method == "lora" and merge:
         lp.merge_lora(m)
     return m.to(device).eval(), tok, cfg, path
 
@@ -589,6 +593,9 @@ def main():
     ap.add_argument("--eps", default="0.5,0.6,0.7,0.8,0.9", help="intruder thresholds")
     ap.add_argument("--topk", type=int, default=10, help="top singular vectors checked for intruders")
     ap.add_argument("--ppl-max-tokens", type=int, default=None, help="cut WikiText test (tests only)")
+    ap.add_argument("--no-merge", action="store_true",
+                    help="decomp step: evaluate LoRA models unmerged, as during training, so delta_nll "
+                         "matches metrics.csv (probe / CKA / weights always use the merged model, in fp32)")
     ap.add_argument("--tiny", action="store_true", help="offline test with the tiny model and fake data")
     args = ap.parse_args()
 
@@ -631,7 +638,12 @@ def main():
                 wiki = lp.tokenize_text(tok, lp.load_wikitext_text("test", fake=args.tiny))
                 if args.ppl_max_tokens:
                     wiki = wiki[: args.ppl_max_tokens]
-            d = forgetting_decomposition(model, wiki, lp.label_token_ids(tok), device=device)
+            if args.no_merge and spec["method"] == "lora":
+                um, _, _, _ = load_spec(spec, model_name, args.out, bucket, device, merge=False)
+                d = forgetting_decomposition(um, wiki, lp.label_token_ids(tok), device=device)
+                del um
+            else:
+                d = forgetting_decomposition(model, wiki, lp.label_token_ids(tok), device=device)
             _append(paths["decomp"], [{**meta, **d}])
             print("  decomp:", {k: round(v, 4) if isinstance(v, float) else v for k, v in d.items()})
         if "probe" in todo:
