@@ -448,3 +448,16 @@ Notes for the write-up: hidden_states index 24 is after the final layer norm; fu
 checkpoints are bf16, so their update is measured against bf16(W0) (`bf16_noise_fro` is the rounding
 floor); with 5 probed layers a Spearman correlation with the probe drop has only 5 points.
 Test offline: `python3 train_cli.py --tiny --run lora8 --out ./t` (etc.), then `python3 rq2.py --tiny --out ./t`.
+
+**3. Layer reversion (GPU, no training).** `python3 reversion.py --bucket gs://coms4705-lora-vs-full-ft`
+is a causal test of where the forgetting lives. For each main run's matched checkpoint (seed 1 by
+default, `--seeds 1,2,3` for all), it copies the pretrained weights back into one part of the model and
+measures WikiText-103 ppl (with the decomposition above) and SST-2 dev/test accuracy again. Variants:
+`final_ln`, `last_block`, `last_block_ln`, `last2_ln`, `last4_ln`, `embed_out` (only full FT changes it),
+`keep_last_ln` (revert everything except the last block and final LN), and with `--per-block` every
+single block. Each (run, variant) pair is saved as soon as it is done, so rerun the same command after an
+interruption. One evaluation is a full WikiText-103 test pass, so seed 1 with the default variants is
+about 3 x 8 passes. Output: `outputs/reversion/`: `reversion.csv` (raw), `reversion_per_run.csv`, and
+`reversion_summary.csv` (mean over seeds: `delta_nll` vs. base, `recovered_share` = share of the run's
+forgetting removed by the reversion, accuracy and accuracy drop vs. the unreverted model).
+Test offline: `python3 reversion.py --tiny --out ./t` after the tiny training runs.
