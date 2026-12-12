@@ -29,6 +29,7 @@ Variants (parameter names are those of GPTNeoXForCausalLM; LoRA models are merge
 
 With --no-merge, LoRA models are kept unmerged (as during training, see rq2.load_spec): reverting a
 module then means setting its lora_B to zero (its frozen W0 already is the pretrained weight).
+Those results go to <out>/reversion_nomerge/ so they never mix with the merged ones in <out>/reversion/.
 
 If <out>/rq2/weights.csv exists (rq2.py --steps weights), the summary step also writes
 dW_vs_recovery_per_run.csv / _summary.csv: Spearman correlation across the blocks between each block's
@@ -176,9 +177,12 @@ def main():
 
     bucket = args.bucket.rstrip("/") + "/outputs" if args.bucket else None
     device = lp.get_device()
-    res = os.path.join(args.out, "reversion")
+    # merged and unmerged results never share a file: the resume check below is keyed on (run_id, variant)
+    # only, so a --no-merge rerun into reversion/ would silently reuse the merged rows (and vice versa)
+    res_name = "reversion_nomerge" if args.no_merge else "reversion"
+    res = os.path.join(args.out, res_name)
     os.makedirs(res, exist_ok=True)
-    lp.pull_from_bucket(bucket and f"{bucket}/reversion", res)            # earlier partial results
+    lp.pull_from_bucket(bucket and f"{bucket}/{res_name}", res)           # earlier partial results
     csv_path = os.path.join(res, "reversion.csv")
 
     specs, model_name = rq2.model_specs(args.out, bucket, "matched", args.tolerance,
@@ -264,7 +268,7 @@ def main():
                 for n in rev:
                     params[n].copy_(ft_state[n])
             if bucket:
-                lp.push_outputs(os.path.dirname(res), bucket, ["reversion"])
+                lp.push_outputs(os.path.dirname(res), bucket, [res_name])
         del model, params, ft_state
         if ckpt and spec["method"] == "full" and bucket:
             os.remove(ckpt)                 # 0.8 GB each; it stays in the bucket
@@ -292,7 +296,7 @@ def main():
                 print("\n== Spearman across blocks: weight change vs. single-block recovery ==\n"
                       + sm.round(3).to_string(index=False))
     if bucket:
-        lp.push_outputs(os.path.dirname(res), bucket, ["reversion"])
+        lp.push_outputs(os.path.dirname(res), bucket, [res_name])
     print("saved to", res)
 
 

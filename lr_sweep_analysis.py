@@ -6,6 +6,7 @@ runs in outputs/lr_sweep/ (made with `train_cli.py --sweep`). Writes to outputs/
   matched_at_main_T.csv     every (method, lr) at the main experiment's target T (the T of notebook 3)
   matched_at_sweep_T.csv    every (method, lr) at a common T over all sweep configurations
   final_checkpoints.csv     the end of training, unmatched
+  matched_at_*_seed_mean.csv  the two matched tables averaged over seeds per (method, lr)
   lr_learning_vs_forgetting.png   dev accuracy vs WikiText-103 perplexity, one panel per method
   lr_forgetting_at_matched.png    forgetting (delta nats/token) at matched accuracy against lr
 
@@ -35,6 +36,11 @@ def load_all(out_dir, bucket, seed):
     return main, both
 
 
+def _r3(t):
+    """round(3) for every column but lr (round(3) turns 1e-4 into 0.0, printed as 0e+00)."""
+    return {c: 3 for c in t.columns if c != "lr"}
+
+
 def matched_table(df, T, tolerance):
     """One row per run: the earliest checkpoint within `tolerance` of T, or a row marked unmatched."""
     ck = lp.checkpoint_rows(df)
@@ -43,12 +49,21 @@ def matched_table(df, T, tolerance):
     for run_id, g in ck.sort_values("step").groupby("run_id"):
         ok = g[g["dev_acc"] >= T - tolerance]
         r = ok.iloc[0] if len(ok) else g.loc[g["dev_acc"].idxmax()]
-        rows.append({"method": r["label"], "lr": r["lr"], "run_id": run_id, "matched": bool(len(ok)),
+        rows.append({"method": r["label"], "lr": r["lr"], "seed": int(r["seed"]), "run_id": run_id,
+                     "matched": bool(len(ok)),
                      "T": round(T, 2), "best_dev_acc": g["dev_acc"].max(), "step": int(r["step"]),
                      "dev_acc": r["dev_acc"], "test_acc": r["test_acc"], "ppl_full": r["ppl_full"],
                      "delta_nll": math.log(r["ppl_full"]) - math.log(base[run_id]),
                      "ppl_ratio": r["ppl_full"] / base[run_id]})
-    return pd.DataFrame(rows).sort_values(["method", "lr"]).reset_index(drop=True)
+    return pd.DataFrame(rows).sort_values(["method", "lr", "seed"]).reset_index(drop=True)
+
+
+def seed_summary(t):
+    """Mean and std over seeds for each (method, lr); n_seeds says how many runs went in."""
+    g = t.groupby(["method", "lr"])
+    cols = ["delta_nll", "dev_acc", "test_acc", "step"]
+    return (g[cols].mean().join(g[cols].std().add_suffix("_std"))
+            .join(g["matched"].all().rename("all_matched")).join(g.size().rename("n_seeds")).reset_index())
 
 
 def plot_curves(df, path):
@@ -61,9 +76,10 @@ def plot_curves(df, path):
         d = df[df["label"] == m]
         lrs = sorted(d["lr"].unique())
         for i, lr in enumerate(lrs):
-            r = d[(d["lr"] == lr) & d["ppl_full"].notna()].sort_values("step")
-            ax.plot(r["dev_acc"], r["ppl_full"], marker="o", ms=3,
-                    color=cmap(i / max(1, len(lrs) - 1)), label=f"lr={lr:.0e}")
+            for j, (_, r) in enumerate(d[(d["lr"] == lr) & d["ppl_full"].notna()].groupby("run_id")):
+                r = r.sort_values("step")                     # one line per seed, same colour
+                ax.plot(r["dev_acc"], r["ppl_full"], marker="o", ms=3,
+                        color=cmap(i / max(1, len(lrs) - 1)), label=f"lr={lr:.0e}" if j == 0 else None)
         ax.axhline(base, color="grey", lw=0.8, ls="--", label="base model")
         ax.set_yscale("log"); ax.set_title(m); ax.set_xlabel("SST-2 dev accuracy (%)")
         ax.legend(fontsize=7)
@@ -80,7 +96,8 @@ def plot_matched(tables, path):
         for m, g in t.groupby("method"):
             g = g.sort_values("lr")
             c = colors.setdefault(m, f"C{len(colors)}")
-            ax.plot(g["lr"], g["delta_nll"], color=c, label=m)
+            mean = g.groupby("lr")["delta_nll"].mean()
+            ax.plot(mean.index, mean.values, color=c, label=m)
             for _, r in g.iterrows():
                 ax.scatter(r["lr"], r["delta_nll"], color=c if r["matched"] else "white",
                            edgecolor=c, zorder=3)
@@ -124,6 +141,8 @@ def main():
     at_main.to_csv(os.path.join(res, "matched_at_main_T.csv"), index=False)
     at_sweep.to_csv(os.path.join(res, "matched_at_sweep_T.csv"), index=False)
     final.to_csv(os.path.join(res, "final_checkpoints.csv"), index=False)
+    seed_summary(at_main).to_csv(os.path.join(res, "matched_at_main_T_seed_mean.csv"), index=False)
+    seed_summary(at_sweep).to_csv(os.path.join(res, "matched_at_sweep_T_seed_mean.csv"), index=False)
     plot_curves(df, os.path.join(res, "lr_learning_vs_forgetting.png"))
     plot_matched([(f"matched at main T = {T_main:.2f}%", at_main),
                   (f"matched at sweep T = {T_sweep:.2f}%", at_sweep)],
@@ -132,9 +151,12 @@ def main():
     pd.set_option("display.width", 200)
     for name, t in (("main T", at_main), ("sweep T", at_sweep)):
         print(f"\n== forgetting at matched accuracy ({name}) ==")
-        print(t.round(3).to_string(index=False, formatters={"lr": "{:.0e}".format}))
+        print(t.round(_r3(t)).to_string(index=False, formatters={"lr": "{:.0e}".format}))
+        sm = seed_summary(t)
+        print(f"-- mean over seeds ({name}) --\n"
+              + sm.round(_r3(sm)).to_string(index=False, formatters={"lr": "{:.0e}".format}))
     print("\n== final checkpoints (unmatched) ==\n"
-          + final.round(3).to_string(index=False, formatters={"lr": "{:.0e}".format}))
+          + final.round(_r3(final)).to_string(index=False, formatters={"lr": "{:.0e}".format}))
     if args.bucket:
         lp.push_outputs(args.out, args.bucket.rstrip("/") + "/outputs", ["lr_sweep_analysis"])
     print("\nsaved to", res)

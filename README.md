@@ -354,6 +354,9 @@ changing code, or after a crash; notebook 1's pilot already tested the training 
 3. **Notebook 3** once all three runs are done (running it earlier is safe: it only uploads its own figures and tables). It writes `results_table.csv`, a LaTeX table for the
    milestone, `figures/training_curves.png`, `figures/learning_vs_forgetting.png` and the backup-rule decision.
 
+Without a notebook runtime, `nb3_analysis_cloudshell.py` does the same as notebook 3 with pandas and
+matplotlib only (no torch), e.g. in Cloud Shell, on local copies of `outputs/runs/` and `baselines.json`.
+
 After the milestone, run seeds 2 and 3: on the VM with the loop in Part F1 (all six runs, about 2 hours), or with
 notebook 2 and `SEED = 2` / `SEED = 3`. Notebook 3 then reports means and standard deviations automatically.
 
@@ -460,8 +463,10 @@ interruption. One evaluation is a full WikiText-103 test pass, so seed 1 with th
 about 3 x 8 passes. Output: `outputs/reversion/`: `reversion.csv` (raw), `reversion_per_run.csv`, and
 `reversion_summary.csv` (mean over seeds: `delta_nll` vs. base, `recovered_share` = share of the run's
 forgetting removed by the reversion, accuracy and accuracy drop vs. the unreverted model).
-The report's numbers (3 seeds, every block, LoRA kept unmerged so the `ft` rows match `metrics.csv`):
-`python3 reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3 --per-block --no-merge`.
+The report's numbers (3 seeds, every block, LoRA merged):
+`python3 reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3 --per-block`.
+With `--no-merge` LoRA stays unmerged, so the `ft` rows match `metrics.csv`; those results go to
+`outputs/reversion_nomerge/` (never mixed with the merged ones) and need every evaluation again.
 If `outputs/rq2/weights.csv` exists, it also writes `dW_vs_recovery_summary.csv`: the Spearman
 correlation, across blocks, between a block's relative weight change and the forgetting that reverting
 that block alone removes.
