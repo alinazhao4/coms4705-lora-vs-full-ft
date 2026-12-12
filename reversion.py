@@ -46,7 +46,9 @@ a Spot shutdown just rerun the same command. Results go to <out>/reversion/ and 
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft                       # seed 1, all methods
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3         # all seeds
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft --per-block           # + every single block
-  # what the report uses: all seeds, every single block, LoRA unmerged
+  # what the report uses: all seeds, every single block, LoRA merged
+  python reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3 --per-block
+  # the same with LoRA unmerged (results go to reversion_nomerge/)
   python reversion.py --bucket gs://coms4705-lora-vs-full-ft --seeds 1,2,3 --per-block --no-merge
   python reversion.py --tiny --out ./test_out                                      # offline test
 """
