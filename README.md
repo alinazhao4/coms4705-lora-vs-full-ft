@@ -484,3 +484,17 @@ measured exactly as before; default learning rates). Runs are saved under `outpu
 
 `ablation_analysis.py` matches every ablation run at the main experiment's T and writes
 `outputs/ablation_analysis/` (`matched_summary.csv`, and with `--decomp` the label-token decomposition).
+
+**5. CKA without the first token (GPU, no training, about 15 min on the L4).** Pythia puts massive
+activations on the first position of every input (an attention sink), and linear CKA is dominated by the
+largest-variance directions, so the first token of each passage could push CKA toward 1. This reruns only
+the CKA step with position 0 of every passage left out, and records the base model's hidden-state norms at
+the first vs. the other positions. It writes `outputs/rq2/cka_nofirst.csv` and
+`settings_cka_nofirst.json` and never touches `cka.csv` or any other RQ2 file:
+
+    python3 rq2.py --bucket gs://coms4705-lora-vs-full-ft --steps cka --cka-skip-first
+    python3 compare_cka.py --bucket gs://coms4705-lora-vs-full-ft
+
+`compare_cka.py` (CPU, seconds) writes `outputs/rq2/cka_compare/`: CKA with and without the first token
+per method and layer (`cka_compare_per_layer.csv`, `cka_compare_summary.csv`, `cka_compare.png`) and the
+base model's first-token vs. other-token norms (`base_norms.csv`).
