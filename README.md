@@ -484,3 +484,22 @@ measured exactly as before; default learning rates). Runs are saved under `outpu
 
 `ablation_analysis.py` matches every ablation run at the main experiment's T and writes
 `outputs/ablation_analysis/` (`matched_summary.csv`, and with `--decomp` the label-token decomposition).
+
+## Report scripts (no GPU, no retraining)
+
+Two small scripts behind numbers and a figure in the final report. Both only read CSVs already in the
+bucket, so they run in Cloud Shell on local copies (`gcloud storage cp -r gs://coms4705-lora-vs-full-ft/outputs/... .`).
+
+**`matched_neighbors.py`: how sensitive is Delta L to the matched-checkpoint choice?** For each main run
+(`410m_{full,lora64,lora8}_s{1,2,3}`) it finds the matched checkpoint (earliest with dev_acc >= T-1, as in
+`lora_project.py`) and prints Delta L at the checkpoints just before and after it, plus the min-max of
+Delta L over every checkpoint with dev_acc >= T-1. Writes `matched_neighbors.csv` into the given folder.
+
+    python3 matched_neighbors.py <local copy of outputs/runs/> [T]      # T defaults to 95.40
+
+**`plot_rq2_layers.py`: Figure 2 of the report.** The same six panels as `rq2.py`'s layer plot (POS probe,
+selectivity, CKA, intruder dimensions left/right, relative update), but the CKA panel is read from
+`cka_nofirst.csv` (CKA with the first position of each passage left out). That file comes from
+`rq2.py --cka-skip-first`, which is on the `cka-nofirst` branch and not on main yet.
+
+    python3 plot_rq2_layers.py <local copy of outputs/rq2/> fig_rq2_layers.png
