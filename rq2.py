@@ -386,17 +386,34 @@ def cka_passages(tok, n: int, length: int, fake: bool, seed: int = 0) -> torch.T
 
 
 @torch.no_grad()
-def cka_per_layer(base, model, passages: torch.Tensor, device, batch_size: int = 16) -> List[float]:
+def cka_per_layer(base, model, passages: torch.Tensor, device, batch_size: int = 16,
+                  skip_first: bool = False, norms: Optional[List[Dict[str, float]]] = None) -> List[float]:
     """Linear CKA (Kornblith et al. 2019) between base and model at every hidden_states index,
-    over all token positions; streaming sums in float64, so no activations are stored."""
+    over all token positions; streaming sums in float64, so no activations are stored.
+
+    skip_first=True leaves out position 0 of every passage. In Pythia the first position carries
+    massive activations (an attention sink) that can dominate linear CKA. If `norms` is a list, it is
+    filled with one dict per hidden_states index describing the BASE model's hidden states: mean L2 norm
+    and largest |coordinate| at position 0 and at the other positions (all positions are measured,
+    whatever skip_first says)."""
     st = None
+    nst = None
     for i in range(0, passages.size(0), batch_size):
         x = passages[i: i + batch_size].to(device)
         hb = base(input_ids=x, output_hidden_states=True).hidden_states
         hm = model(input_ids=x, output_hidden_states=True).hidden_states
         if st is None:
             st = [dict(n=0, sx=0, sy=0, xx=0, yy=0, xy=0) for _ in hb]
+            nst = [dict(n0=0, nr=0, s0=0.0, sr=0.0, m0=0.0, mr=0.0) for _ in hb]
         for l, (a, b) in enumerate(zip(hb, hm)):
+            if norms is not None:
+                q = nst[l]
+                a0, ar = a[:, 0].float(), a[:, 1:].float()
+                q["s0"] += a0.norm(dim=-1).sum().item(); q["n0"] += a0.size(0)
+                q["sr"] += ar.norm(dim=-1).sum().item(); q["nr"] += ar.size(0) * ar.size(1)
+                q["m0"] = max(q["m0"], a0.abs().max().item()); q["mr"] = max(q["mr"], ar.abs().max().item())
+            if skip_first:
+                a, b = a[:, 1:], b[:, 1:]          # drop the first token of every passage
             X = a.reshape(-1, a.size(-1)).double(); Y = b.reshape(-1, b.size(-1)).double()
             s = st[l]
             s["n"] += X.size(0); s["sx"] = s["sx"] + X.sum(0); s["sy"] = s["sy"] + Y.sum(0)
@@ -408,6 +425,10 @@ def cka_per_layer(base, model, passages: torch.Tensor, device, batch_size: int =
         cxx = s["xx"] - n * torch.outer(mx, mx)
         cyy = s["yy"] - n * torch.outer(my, my)
         out.append(((cxy ** 2).sum() / (torch.linalg.matrix_norm(cxx) * torch.linalg.matrix_norm(cyy))).item())
+    if norms is not None:
+        norms.clear()
+        norms.extend({"base_norm_first": q["s0"] / q["n0"], "base_norm_rest": q["sr"] / q["nr"],
+                      "base_maxabs_first": q["m0"], "base_maxabs_rest": q["mr"]} for q in nst)
     return out
 
 
@@ -596,10 +617,17 @@ def main():
     ap.add_argument("--no-merge", action="store_true",
                     help="decomp step: evaluate LoRA models unmerged, as during training, so delta_nll "
                          "matches metrics.csv (probe / CKA / weights always use the merged model, in fp32)")
+    ap.add_argument("--cka-skip-first", action="store_true",
+                    help="CKA without the first token of each passage (Pythia's massive first-token "
+                         "activations can dominate linear CKA); saved to cka_nofirst.csv with the base "
+                         "model's hidden-state norms at the first vs. other positions. Use with --steps cka")
     ap.add_argument("--tiny", action="store_true", help="offline test with the tiny model and fake data")
     args = ap.parse_args()
 
     steps = [s.strip() for s in args.steps.split(",") if s.strip()]
+    if args.cka_skip_first and steps != ["cka"]:
+        print("--cka-skip-first: running the cka step only (the other steps and their files are untouched)")
+        steps = ["cka"]
     eps_list = [float(e) for e in args.eps.split(",")]
     bucket = args.bucket.rstrip("/") + "/outputs" if args.bucket else None
     device = lp.get_device()
@@ -610,9 +638,11 @@ def main():
     specs, model_name = model_specs(args.out, bucket, args.which, args.tolerance,
                                     args.runs.split(",") if args.runs else None)
     paths = {k: os.path.join(res, f) for k, f in (("decomp", "decomposition.csv"), ("probe", "pos_probe.csv"),
-                                                    ("tags", "pos_probe_per_tag.csv"), ("cka", "cka.csv"),
+                                                    ("tags", "pos_probe_per_tag.csv"),
+                                                    ("cka", "cka_nofirst.csv" if args.cka_skip_first else "cka.csv"),
                                                     ("weights", "weights.csv"))}
-    with open(os.path.join(res, "settings.json"), "w") as f:
+    # a CKA-without-first-token run keeps its own settings file, so the main run's record is not overwritten
+    with open(os.path.join(res, "settings_cka_nofirst.json" if args.cka_skip_first else "settings.json"), "w") as f:
         json.dump({**vars(args), "models": specs, "device": str(device)}, f, indent=2, default=str)
 
     model_steps = [s for s in ("decomp", "probe", "cka", "weights") if s in steps]
@@ -658,8 +688,13 @@ def main():
         if "cka" in todo:
             if passages is None:
                 passages = cka_passages(tok, args.cka_passages, args.cka_len, args.tiny)
-            vals = cka_per_layer(base, model, passages, device)
-            _append(paths["cka"], [{**meta, "layer": l, "cka": v} for l, v in enumerate(vals)])
+            if args.cka_skip_first:
+                nrm: List[Dict[str, float]] = []
+                vals = cka_per_layer(base, model, passages, device, skip_first=True, norms=nrm)
+                _append(paths["cka"], [{**meta, "layer": l, "cka": v, **nrm[l]} for l, v in enumerate(vals)])
+            else:
+                vals = cka_per_layer(base, model, passages, device)
+                _append(paths["cka"], [{**meta, "layer": l, "cka": v} for l, v in enumerate(vals)])
             print("  cka:", [round(v, 3) for v in vals])
         if "weights" in todo:
             if base_svd is None:
